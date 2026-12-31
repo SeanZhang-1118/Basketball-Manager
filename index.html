@@ -251,6 +251,13 @@
       .banner .champ{ font-size:30px; font-weight:800; margin:2px 0; }
       .toast{ position:fixed; left:50%; transform:translateX(-50%); bottom:86px; z-index:70; background:var(--ink); color:var(--bg);
         padding:10px 18px; border-radius:99px; font-size:14px; box-shadow:var(--shadow); max-width:92vw; text-align:center; }
+      /* ---------- 广告遮罩(模拟):层级最高,盖过谈判半屏弹窗(58/59)、关键球弹窗(60)、吸底条(40/44)与 toast(70) ---------- */
+      #adoverlay .adback{ position:fixed; inset:0; background:rgba(5,10,16,.8); z-index:90; display:flex; align-items:center; justify-content:center; padding:16px; }
+      .adbox{ background:var(--panel); color:var(--ink); width:100%; max-width:440px; border-radius:18px; padding:20px 18px;
+        padding-bottom:calc(20px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px))); text-align:center; box-shadow:var(--shadow); }
+      .adprog{ height:8px; border-radius:99px; background:var(--line); overflow:hidden; margin-top:14px; }
+      .adprog-in{ height:100%; background:var(--acc); border-radius:99px; transition:width .9s linear; }
+      @media (prefers-reduced-motion: reduce){ .adprog-in{ transition:none; } }
       .hidden{ display:none !important; }
       /* ---------- trade ---------- */
       .tsel{ display:flex; align-items:center; gap:8px; width:100%; text-align:left; padding:9px 10px; margin:5px 0;
@@ -1037,6 +1044,7 @@
         tradeSel: null, champSeen: false, phase: "season", draft: null,
         faPool: [], hof: [], retiredThisSeason: [], offPhase: null, neg: null, negOffer: null, pendingTalk: null,
         elim: null, elimPending: false,
+        adUse: {}, /* 广告权益已用次数:{ trade/win/neg: {season, n} },口径见 adUsed() */
         pendingInjuries: [] /* 本段模拟新发生的自家伤病队列:停靠点渲染时合并成一个弹窗,关掉即清空、不重复弹 */
       };
       MONTHS = S.totalGames===66 ? MONTHS66 : MONTHS82;
@@ -1626,6 +1634,37 @@
       resetTradeSel(); S.tradeSel.target = T.id;
       render();
     }
+    /* 广告点位·交易强通关:组包恰好只有一项不达标(薪资配平 / 价值分二选一)时,
+       看完广告豁免那一项、按现有成交流程落盘。一口价判定(evalTrade)本身不改——
+       这是判定之外的独立通道;成交后的薪资/阵容后果按真实结果呈现(可以超帽,不再拦截)。
+       次数只在真正成交时消耗:广告没看完、或看完后条件已变(不再是恰好一项不达标)都不消耗;
+       若看完后发现已经能正常成交,则走普通 proposeTrade,同样不耗次数。 */
+    function adTradeForce(){
+      if(!adAvailable("trade")) return;
+      var ev0 = evalTrade();
+      if(ev0.empty || ev0.ok || (!ev0.salOk) === (ev0.outVal < ev0.need)) return;
+      showRewardedAd("trade").then(function(watched){
+        if(!watched){ toast("广告未看完，交易未生效，次数未消耗。"); return; }
+        var ev = evalTrade();
+        if(ev.empty) return;
+        if(ev.ok){ proposeTrade(); return; }
+        var failSal = !ev.salOk, failVal = ev.outVal < ev.need;
+        if(failSal === failVal){ toast("交易条件已变化（不再是只有一项不达标），广告权益未使用。"); return; }
+        var ts = S.tradeSel, T = teamById(ts.target), U = userTeam();
+        var myOut = ts.out.map(function(idx){ return U.players.filter(function(x){return x.idx===idx;})[0]; }).filter(Boolean);
+        var theirOut = ts.inn.map(function(idx){ return T.players.filter(function(x){return x.idx===idx;})[0]; }).filter(Boolean);
+        var myPkLabels = (ts.outPicks||[]).map(function(id){ var pk = pickById(id); return pk ? pickLabel(pk) : ""; }).filter(Boolean);
+        var theirPkLabels = (ts.inPicks||[]).map(function(id){ var pk = pickById(id); return pk ? pickLabel(pk) : ""; }).filter(Boolean);
+        executeSwap(T, myOut, theirOut, ts.outPicks||[], ts.inPicks||[]);
+        adConsume("trade");
+        var desc = "你送出 " + (myOut.map(function(p){return p.name;}).join("、") || "—") + (myPkLabels.length ? " + " + myPkLabels.join("、") : "")
+          + "，得到 " + (theirOut.map(function(p){return p.name;}).join("、") || "—") + (theirPkLabels.length ? " + " + theirPkLabels.join("、") : "");
+        S.news.push("✅ 交易达成（与 " + T.cn + "，广告豁免" + (failSal ? "薪资配平" : "价值分") + "）：" + desc + "。");
+        S.tradeLog.unshift({ txt: "与 " + T.cn + " 成交（广告豁免" + (failSal ? "薪资" : "价值") + "）：" + desc, ok:true });
+        resetTradeSel(); S.tradeSel.target = T.id;
+        render();
+      });
+    }
     function maybeGenerateOffers(){
       if(!tradeOpen() || S.phase!=="season") return;
       if(S.offers.length>=2) return;
@@ -1672,6 +1711,110 @@
       toastMsg = msg; render();
       if(toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(function(){ toastMsg=null; render(); }, 3400);
+    }
+
+    /* ================= 激励广告:统一服务层 + 配置(预留接口,现阶段为模拟实现) =================
+       全站唯一入口:showRewardedAd(placementId) -> Promise<boolean>。
+       true = 完整看完,发放权益;false = 中途关闭 / 总开关关闭,不发权益、不消耗次数。
+       游戏逻辑只依赖这个接口与返回值,三个点位不得绕过它直接操作广告 DOM 或自算权益。
+       【真 SDK 挂接点】当前由下方 adProviderShow 提供模拟实现(不加载任何外部资源,
+       界面明确标注「模拟」)。将来接真实激励视频 SDK 时,只替换 adProviderShow 一个函数:
+       调 SDK 播放,完整播放回调里 resolve(true)、中途关闭回调里 resolve(false) 即可,
+       游戏侧(三个点位、计数、上限配置)一行不用改。 */
+    var AD_CONFIG = {
+      enabled: true,        /* 总开关:false 时所有广告按钮不渲染、showRewardedAd 直接返回 false */
+      tradePerSeason: 3,    /* 交易强通关:每赛季上限 */
+      winPerSeason: 1,      /* 关键场直胜:每赛季上限 */
+      negPerOffseason: 2,   /* 谈判强制接受:每休赛期上限 */
+      mockDurationSec: 5    /* 模拟广告时长(秒);真 SDK 接入后此项不再起作用 */
+    };
+    var AD_PLACEMENTS = {
+      trade: { name: "交易强通关", capKey: "tradePerSeason" },
+      win:   { name: "关键场直胜", capKey: "winPerSeason" },
+      neg:   { name: "谈判强制接受", capKey: "negPerOffseason" }
+    };
+    /* 计数进存档:S.adUse = { trade:{season,n}, win:{season,n}, neg:{season,n} }。
+       season 记使用时的 S.seasonIdx:交易/直胜按赛季、谈判按休赛期,而休赛期全程 seasonIdx
+       不变、开启新赛季才 +1,所以同一个键就能界定三个周期;读取时 season 与当前不符即视为
+       新周期 0 次——跨季自动重置,不需要任何重置钩子。老存档没有 adUse 字段时按 0 次已用,
+       存档结构向后兼容。剩余次数由 adLeft() 统一算,按钮文案直接取它。 */
+    function adUsed(placementId){
+      if(!AD_PLACEMENTS[placementId] || !S || !S.adUse) return 0;
+      var rec = S.adUse[placementId];
+      if(!rec || rec.season !== S.seasonIdx) return 0;
+      return rec.n || 0;
+    }
+    function adLeft(placementId){
+      if(!AD_PLACEMENTS[placementId]) return 0;
+      return Math.max(0, (AD_CONFIG[AD_PLACEMENTS[placementId].capKey] || 0) - adUsed(placementId));
+    }
+    function adAvailable(placementId){
+      return AD_CONFIG.enabled && !!AD_PLACEMENTS[placementId] && adLeft(placementId) > 0;
+    }
+    function adConsume(placementId){
+      if(!S || !AD_PLACEMENTS[placementId]) return;
+      if(!S.adUse) S.adUse = {};
+      var rec = S.adUse[placementId];
+      if(!rec || rec.season !== S.seasonIdx) S.adUse[placementId] = { season: S.seasonIdx, n: 1 };
+      else rec.n++;
+    }
+    var adSession = null; /* 进行中的一次广告:{ placementId, resolve, left, done, timer };同一时刻只许一个 */
+    function showRewardedAd(placementId){
+      return new Promise(function(resolve){
+        if(!AD_CONFIG.enabled || !AD_PLACEMENTS[placementId] || adSession){ resolve(false); return; }
+        adProviderShow(placementId, resolve);
+      });
+    }
+    /* ---- provider 适配区(当前 = 模拟广告) ---- */
+    function adProviderShow(placementId, resolve){
+      adSession = { placementId: placementId, resolve: resolve, left: AD_CONFIG.mockDurationSec, done: false, timer: null };
+      renderAdOverlay();
+      adSession.timer = setInterval(function(){
+        if(!adSession) return;
+        adSession.left--;
+        if(adSession.left <= 0){
+          adSession.left = 0; adSession.done = true;
+          clearInterval(adSession.timer); adSession.timer = null;
+        }
+        renderAdOverlay();
+      }, 1000);
+    }
+    function finishAd(watched){
+      if(!adSession) return;
+      var s = adSession; adSession = null;
+      if(s.timer) clearInterval(s.timer);
+      renderAdOverlay();
+      s.resolve(!!watched);
+    }
+    function adOverlayEl(){
+      var el = document.getElementById("adoverlay");
+      if(!el){ el = document.createElement("div"); el.id = "adoverlay"; document.body.appendChild(el); }
+      return el;
+    }
+    /* 遮罩独立于 #app/#modal 渲染:游戏 render() 重绘页面时不会冲掉正在播的广告。
+       倒计时结束前:点遮罩或「放弃观看」都算未看完(resolve false);结束后只有
+       点「领取奖励」才算看完(resolve true),与真实激励广告的口径一致。 */
+    function renderAdOverlay(){
+      var el = adOverlayEl();
+      if(!adSession){ el.innerHTML = ""; return; }
+      var pl = AD_PLACEMENTS[adSession.placementId];
+      var total = AD_CONFIG.mockDurationSec;
+      var pct = total > 0 ? Math.round((total - adSession.left) / total * 100) : 100;
+      var inner = "<div class='adbox'>"
+        + "<span class='chip hot'>模拟广告</span>"
+        + "<h2 style='margin:10px 0 4px'>📺 广告播放中（模拟）</h2>"
+        + "<p class='sub' style='margin:0'>权益点位：" + esc(pl.name) + "。这是预留接口的模拟占位，将来替换为真实广告后，玩法与次数规则不变。</p>";
+      if(!adSession.done){
+        inner += "<div class='adprog'><div class='adprog-in' style='width:" + pct + "%'></div></div>"
+          + "<p class='num' style='font-size:26px;font-weight:700;margin:8px 0 2px'>" + adSession.left + " 秒</p>"
+          + "<p class='sub' style='margin:0 0 12px'>完整看完才能领取权益；现在关闭视为未看完，不发权益、也不消耗次数。</p>"
+          + "<button class='btn big' style='width:100%' data-act='adabort'>✕ 放弃观看</button>";
+      } else {
+        inner += "<div class='adprog'><div class='adprog-in' style='width:100%'></div></div>"
+          + "<p style='margin:10px 0 12px'>✅ 广告已完整播放（模拟），可以领取权益了。</p>"
+          + "<button class='btn pri big' style='width:100%' data-act='adclaim'>领取奖励</button>";
+      }
+      el.innerHTML = "<div class='adback'" + (adSession.done ? "" : " data-act='adabort'") + ">" + inner + "</div>";
     }
 
     /* ================= 申请交易(简化版:只算上场时间缺口) ================= */
@@ -1936,6 +2079,28 @@
       ng.msg = "他拒绝了这份报价。谈判只有一轮，本休赛期不能再和他谈。" + (ng.kind==="resign" ? "窗口关闭后他会进入自由市场，本休赛期同样锁定。" : "他留在自由市场里，本休赛期同样锁定。");
       S.news.push("❌ " + p.name + " 拒绝了你的报价（" + fmt(off,1) + "M × " + yrs + " 年）。");
       render();
+    }
+    /* 广告点位·谈判强制接受:一轮谈判被拒(rejected/closed 终局)后,看完广告按玩家
+       本轮提交的报价(年薪+年限)强制签约,落盘走 doSign——与正常签成完全一致(续约留队/
+       自由签约入队、超员裁人、动态、自动关弹窗)。要价公式与接受阈值不改,这是判定之外
+       的独立通道。前置校验仍适用:自由签约超帽(非底薪例外)不得靠广告绕过——按钮不渲染、
+       函数入口也再拦一次;次数在签约落盘时才消耗,没看完/状态已变都不消耗。 */
+    function adNegForce(){
+      var ng = S.neg; if(!ng || !ng.done) return;
+      if(ng.result!=="rejected" && ng.result!=="closed") return;
+      if(!S.negOffer || capBlocked(S.negOffer.salary)) return;
+      if(!adAvailable("neg")) return;
+      var off = S.negOffer.salary, yrs = S.negOffer.years;
+      showRewardedAd("neg").then(function(watched){
+        if(!watched){ toast("广告未看完，未强制签约，次数未消耗。"); return; }
+        if(!S.neg || S.neg!==ng || !S.neg.done) return; /* 期间弹窗已关/会话已变 */
+        var p = negPlayer(); if(!p) return;
+        if(capBlocked(off)){ toast("薪资空间已变化，这份报价现在超帽了，无法签约，广告权益未使用。"); return; }
+        doSign(p, off, yrs);
+        adConsume("neg");
+        S.neg = null; /* 与正常签成一致:关弹窗回列表 */
+        toast("✍️ 强制签约达成（广告权益）：" + p.name + " · " + yrs + " 年 · 年薪 " + fmt(off,1) + "M");
+      });
     }
     function negStep(dir){
       if(!S.negOffer || !S.neg) return;
@@ -3202,6 +3367,7 @@
         DEADLINE_ROUND = deadlineRound(); ASG_ROUND = asgRound();
         syncCap(); /* 老存档按其当前赛季年份取帽 */
         if(!S.tradeSel) resetTradeSel();
+        if(!S.adUse) S.adUse = {}; /* 广告计数迁移:老存档没有此字段,补空对象,已用次数按 0 算 */
         repairAllIdx(); /* 旧存档可能已有同队 idx 重号(跨队流动造成),加载时修复,避免续约谈判串人 */
         migratePicks(); /* 旧存档没有具体年份选秀权:补建资产并把笼统的 pickOwner 映射到最近年份首轮签 */
         /* 伤病字段迁移:老存档球员没有 injName/injTotal——已有 miss 的按剩余场次补一个同档伤名,
@@ -3787,6 +3953,8 @@
           + "<div class='rowflex' style='margin-top:12px'><b>主攻点</b><select class='sel' data-chg='focus'>"+focusOpts+"</select></div>"
           + "<div class='simbtns' style='margin-top:12px'><button class='btn pri big' data-act='playgame'>模拟本场</button>"
           + "<button class='btn big' data-act='playround'>⏩ 模拟本轮</button></div>"
+          + (isKey && adAvailable("win") ? "<p style='margin:10px 0 0'><button class='btn big' style='width:100%' data-act='adwin'>📺 看广告直接获胜（本季剩 " + adLeft("win") + " 次）</button></p>"
+            + "<p class='sub' style='margin:6px 0 0'>广告权益（模拟）：只在天王山 / 抢七出现。看完广告后本场按一场数据自洽的胜场直接落定，不触发关键球抉择；每赛季最多 " + AD_CONFIG.winPerSeason + " 次。</p>" : "")
           + "<p class='sub' style='margin:8px 0 0'>「模拟本轮」按当前战术、防守策略与主攻点一口气打完整个系列赛，其他系列赛同步推进；天王山 / 抢七的关键球抉择将自动按当前设置执行，不会中途停下。</p></div>";
         var lastG = cur.games[cur.games.length-1];
         if(lastG){
@@ -3843,6 +4011,49 @@
       while(!sr.done && guard++<7){ simSeriesGame(sr); }
       advanceCpuSeries();
       render();
+    }
+    /* 广告点位·关键场直胜:仅天王山(大比分 2-2 的第 5 场)/抢七(3-3 的第 7 场)、
+       且该场未打时可用,每赛季上限见 AD_CONFIG.winPerSeason,用完按钮消失。
+       生成胜场的方式:反复走正常 simGame 引擎直到本队获胜(上限 60 次)——取到的就是
+       一场引擎原生的自洽胜场(比分与双方球员数据行同源生成);极端情况下 60 次仍未胜,
+       则以对手实际得分为基准、用引擎同口径的 allocStats 为本队重出一份更高分的数据行、
+       比分随之更新。两条路径都不存在比分与数据对不上的假账。
+       落盘走 simSeriesGame:系列赛比分、晋级、伤病推进与正常赢球完全一致,关键球抉择
+       不触发;只作用于这一场,其他系列赛按「模拟本场」同口径同步一场。次数在落盘时消耗。 */
+    function adWinGame(){
+      if(!adAvailable("win") || S.pendingClutch) return;
+      var sr = currentUserSeries(); if(!sr) return;
+      var gno = sr.games.length + 1;
+      var isKey = (gno===5 && sr.hw===2 && sr.lw===2) || gno===7;
+      if(!isKey) return;
+      showRewardedAd("win").then(function(watched){
+        if(!watched){ toast("广告未看完，本场未生效，次数未消耗。"); return; }
+        var sr2 = currentUserSeries();
+        if(!sr2 || sr2 !== sr || sr.done) return; /* 期间状态已变:不落盘、不耗次数 */
+        forceWinSeriesGame(sr);
+        adConsume("win");
+        advanceCpuOneGame();
+        render();
+      });
+    }
+    function forceWinSeriesGame(sr){
+      var homeId = nextHomeId(sr), awayId = homeId===sr.hi ? sr.lo : sr.hi;
+      var userHome = homeId===S.userId;
+      var g = null, won = false;
+      for(var i=0;i<60 && !won;i++){
+        g = simGame(homeId, awayId, { playoff:true, noCommit:true });
+        won = userHome ? g.hs>g.as : g.as>g.hs;
+      }
+      if(!won && g){
+        var oScore = userHome ? g.as : g.hs;
+        var target = oScore + ri(2, 9);
+        if(userHome){ g.hLines = allocStats(teamById(homeId), g.hAct, target, g.aR.reb, g.hR.reb); g.hs = target; }
+        else { g.aLines = allocStats(teamById(awayId), g.aAct, target, g.hR.reb, g.aR.reb); g.as = target; }
+      }
+      simSeriesGame(sr, g);
+      var us = userHome ? g.hs : g.as, os = userHome ? g.as : g.hs;
+      var uw = sr.hi===S.userId ? sr.hw : sr.lw, ow = sr.hi===S.userId ? sr.lw : sr.hw;
+      S.news.push("📺 关键场直胜（广告权益）：" + (sr.games.length>=7 ? "抢七" : "天王山") + "之战，你的球队 " + us + " : " + os + " 拿下本场，系列赛比分 " + uw + " : " + ow + "。");
     }
     function playUserSeriesGame(){
       var sr = currentUserSeries(); if(!sr) return;
@@ -4382,13 +4593,25 @@
         }
         return h;
       }
+      /* 广告点位·交易强通关按钮:恰好只有一项不达标且次数未用完时才拼出来;
+         两项都不达标不出现(一次只免一项),两项都达标走正常提交,次数用完自动消失 */
+      var adTradeBtn = "";
+      if(!ev.empty && !ev.ok){
+        var failSal0 = !ev.salOk, failVal0 = ev.outVal < ev.need;
+        if(failSal0 !== failVal0 && adAvailable("trade")){
+          adTradeBtn = "<p style='margin:8px 0 0'><button class='btn big' style='width:100%' data-act='adtrade'>📺 看广告完成交易（免除"
+            + (failSal0 ? "薪资配平" : "价值差 " + fmt(ev.gap,0) + " 分") + "，本季剩 " + adLeft("trade") + " 次）</button></p>"
+            + "<p class='sub' style='margin:6px 0 0'>广告权益（模拟）：只免除不达标的那一项，另一项必须已达标；成交按真实结果落盘。</p>";
+        }
+      }
       var outPlayers = ts.out.map(function(idx){ return U.players.filter(function(x){return x.idx===idx;})[0]; }).filter(Boolean);
       var inPlayers = ts.inn.map(function(idx){ return T.players.filter(function(x){return x.idx===idx;})[0]; }).filter(Boolean);
       var outPicks = (ts.outPicks||[]).map(function(id){ return pickById(id); }).filter(Boolean);
       var inPicks = (ts.inPicks||[]).map(function(id){ return pickById(id); }).filter(Boolean);
       html += "<h2>🤝 发起交易（一口价）</h2>"
         + "<details class='rules'><summary>规则说明：价值分达标 + 薪资配平即成交 · 工资帽 "+fmt(SALARY_CAP,2)+"M · 你队总薪资 "+fmt(payroll(U),1)+"M（点开看折价规则）</summary>"
-        + "<p>显示的分和判定用的分是同一套。球员价值按总评算（年轻加成、老将与玻璃人折价、公开申请交易再打 85 折）；选秀权按轮次、原属队强弱推算的预估顺位和兑现年份折价算。成交条件：你送出的总分 ≥ 对方总分的 92%（达标线），且薪资配平通过（双方都有球员时，超帽方进出薪资要在 125% 内对等；纯选秀权一侧不占薪资、直接放行，只校验接收球员的一方成交后总薪资不超过工资帽+15M）。</p></details>"
+        + "<p>显示的分和判定用的分是同一套。球员价值按总评算（年轻加成、老将与玻璃人折价、公开申请交易再打 85 折）；选秀权按轮次、原属队强弱推算的预估顺位和兑现年份折价算。成交条件：你送出的总分 ≥ 对方总分的 92%（达标线），且薪资配平通过（双方都有球员时，超帽方进出薪资要在 125% 内对等；纯选秀权一侧不占薪资、直接放行，只校验接收球员的一方成交后总薪资不超过工资帽+15M）。</p>"
+        + "<p>广告权益（模拟）：交易强通关每赛季 " + AD_CONFIG.tradePerSeason + " 次——组包只有薪资或价值一项不达标时，看广告可免除那一项直接成交（两项都不达标不能用）；季后赛天王山 / 抢七直胜每赛季 " + AD_CONFIG.winPerSeason + " 次；谈判被拒后强制接受每休赛期 " + AD_CONFIG.negPerOffseason + " 次（自由签约超帽不可用）。完整看完模拟广告才发放，中途关闭不发、也不消耗次数。</p></details>"
         + "<div class='card' style='margin-top:10px'><div class='rowflex'><b>交易对象</b><select class='sel' data-chg='ttarget'>"+teamOpts+"</select><span class='sub'>对方总薪资 "+fmt(payroll(T),1)+"M</span></div></div>"
         /* 第一区块:双方交易内容(已选汇总),两列对照 */
         + "<div class='card' style='margin-top:12px'><h3 style='margin-top:0'>交易内容</h3>"
@@ -4404,7 +4627,7 @@
             + "<br>" + (ev.ok ? "<b class='good'>对方会接受</b>：两项都满足，点下方按钮即成交。"
               : "<b class='bad'>对方不会接受</b>：" + (!ev.salOk && ev.outVal<ev.need ? "价值还差 "+fmt(ev.gap,0)+" 分，且薪资配不平。" : !ev.salOk ? "薪资配不平。" : "筹码价值还差 "+fmt(ev.gap,0)+" 分，加人或加选秀权。"))
             + "</div>")
-        + "<p style='margin:12px 0 0'><button class='btn pri big' data-act='propose' "+((ev.ok)?"":"disabled")+">提交交易</button></p></div>"
+        + "<p style='margin:12px 0 0'><button class='btn pri big' data-act='propose' "+((ev.ok)?"":"disabled")+">提交交易</button></p>" + adTradeBtn + "</div>"
         /* 第二区块:两方筹码池,左右两列,每列顶部独立切换球员/选秀权,只显示一类 */
         + "<h3 style='margin:16px 0 6px'>选择筹码</h3>"
         + "<div class='trade-cols trade-pool'>"
@@ -4436,6 +4659,12 @@
       var html = "<div class='rowflex'><b>💬 谈判 · "+esc(ng.name)+"</b><span class='chip'>"+(ng.kind==="resign"?"续约（可超帽）":"自由签约（不可超帽）")+"</span><span class='spacer'></span><button class='btn ghost small' data-act='negclose'>关闭</button></div>";
       if(ng.done){
         html += "<div class='verdict "+(ng.result==="signed"?"ok":"no")+"' style='margin-top:10px'>"+esc(ng.msg)+"</div>";
+        /* 广告点位·谈判强制接受:只在被拒终局(rejected/closed)出现;自由签约超帽
+           (非底薪例外)是硬性非法——不渲染强签按钮,广告不能绕过;续约可超帽不变 */
+        if((ng.result==="rejected" || ng.result==="closed") && S.negOffer && adAvailable("neg") && !capBlocked(S.negOffer.salary)){
+          html += "<p style='margin:10px 0 0'><button class='btn big' style='width:100%' data-act='adneg'>📺 看广告强制接受（本休赛期剩 "+adLeft("neg")+" 次）</button></p>"
+            + "<p class='sub' style='margin:6px 0 0'>广告权益（模拟）：按你本轮提交的报价（年薪 "+fmt(S.negOffer.salary,1)+"M · "+S.negOffer.years+" 年）强制签约，合同照报价落盘。</p>";
+        }
         return html;
       }
       if(!p){ html += "<p class='sub' style='margin-top:10px'>这位球员已经不在名单里了。</p>"; return html; }
@@ -4608,6 +4837,11 @@
       else if(act==="negresign") openNeg("resign", parseInt(a1,10), a2);
       else if(act==="negfa") openNeg("fa", parseInt(a1,10), a2);
       else if(act==="negoffer") submitNegOffer();
+      else if(act==="adtrade") adTradeForce();
+      else if(act==="adwin") adWinGame();
+      else if(act==="adneg") adNegForce();
+      else if(act==="adabort") finishAd(false);
+      else if(act==="adclaim"){ if(adSession && adSession.done) finishAd(true); }
       else if(act==="negclose"){ S.neg = null; render(); }
       else if(act==="negstep") negStep(parseFloat(a1));
       else if(act==="finishseason") finishSeasonQuick();
@@ -4646,6 +4880,10 @@
     window.advanceAndRender = advanceAndRender; window.closeClutch = closeClutch;
     window.resolveClutchAttack = resolveClutchAttack; window.resolveClutchDefend = resolveClutchDefend;
     window.restart = restart;
+    window.showRewardedAd = showRewardedAd; window.AD_CONFIG = AD_CONFIG;
+    window.adLeft = adLeft; window.adUsed = adUsed; window.adAvailable = adAvailable;
+    window.adTradeForce = adTradeForce; window.adWinGame = adWinGame; window.adNegForce = adNegForce;
+    window.forceWinSeriesGame = forceWinSeriesGame;
 
     render();
     </script>
