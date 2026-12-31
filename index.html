@@ -129,6 +129,9 @@
       .tac p{ margin:4px 0 0; color:var(--mut); font-size:12.5px; }
       .prow{ display:grid; grid-template-columns:1fr auto; gap:4px 12px; padding:11px 0; border-bottom:1px solid var(--line); }
       .prow:last-child{ border-bottom:0; }
+      .lgroup{ display:flex; align-items:center; gap:8px; padding:16px 0 3px; font-weight:700; font-size:15.5px; }
+      .lgroup:first-child{ padding-top:4px; }
+      .lgroup .cnt{ color:var(--mut); font-weight:600; font-size:12.5px; }
       .pname{ font-weight:700; font-size:15.5px; }
       .pmeta{ color:var(--mut); font-size:12.5px; }
       .dims{ display:grid; grid-template-columns:repeat(6,1fr); gap:6px; margin-top:7px; }
@@ -1045,7 +1048,8 @@
         faPool: [], hof: [], retiredThisSeason: [], offPhase: null, neg: null, negOffer: null, pendingTalk: null,
         elim: null, elimPending: false,
         adUse: {}, /* 广告权益已用次数:{ trade/win/neg: {season, n} },口径见 adUsed() */
-        pendingInjuries: [] /* 本段模拟新发生的自家伤病队列:停靠点渲染时合并成一个弹窗,关掉即清空、不重复弹 */
+        pendingInjuries: [], /* 自家新伤队列:模拟中一出现就暂停并弹窗(同场多人合并),确认后清空、不重复弹 */
+        simPlan: null /* 未完成的模拟计划(因伤暂停时保留):{kind:"rounds",target} 或 {kind:"poRound",srId};随存档走,重开只恢复不自动执行 */
       };
       MONTHS = S.totalGames===66 ? MONTHS66 : MONTHS82;
       DEADLINE_ROUND = deadlineRound(); ASG_ROUND = asgRound();
@@ -1161,7 +1165,7 @@
       });
       (S.faPool||[]).forEach(function(p){ developPlayer(p); p.peakOvr = Math.max(p.peakOvr||0, ovrOf(p)); p.askNoise = rnd(0.95,1.05); });
       S.pendingTalk = null; S.neg = null;
-      S.elim = null; S.elimPending = false; S.pendingInjuries = [];
+      S.elim = null; S.elimPending = false; S.pendingInjuries = []; S.simPlan = null;
       S.cur = 0; S.schedule = buildSchedule();
       S.userGames = []; S.asg = null; S.asgDone = false;
       S.deadlineHit = false; S.po = null; S.awards = null;
@@ -1189,6 +1193,35 @@
     }
 
     /* ---------- 出场名单与分钟 ---------- */
+    /* 阵容深度与当前首发(纯派生,不落存档:由 baseMin 深度序 + 伤停状态实时算出,
+       交易/签约/裁人改了阵容或 baseMin 后自动跟随;伤员被交易走、顶替者被交易走都不会把人塞回来)。
+       基线首发 = 深度序(轮换分钟 baseMin 降序、同分钟按总评)前 5 人,即各处排轮换时定的那五人。
+       当前首发 = 健康基线首发 + 顶替者:基线首发伤停(或赛季报销)时,先取同位置深度序最靠前的
+       健康替补,无同位置时取健康替补中总评最高者;每名伤员最多占一个顶替者。
+       伤愈(miss 归 0)后派生结果自动回到基线,无需任何手动操作或状态清理。 */
+    function computeLineup(team){
+      var depth = team.players.slice().sort(function(a,b){ return b.baseMin-a.baseMin || ovrOf(b)-ovrOf(a); });
+      var baseline = depth.slice(0,5);
+      function out(p){ return p.outSeason || p.miss>0; }
+      var baseSet = {}, starterSet = {}, subs = []; /* subs: [顶替者, 被顶替的伤员] */
+      baseline.forEach(function(p){ baseSet[p.idx]=1; });
+      var starters = [];
+      baseline.forEach(function(p){ if(!out(p)){ starters.push(p); starterSet[p.idx]=1; } });
+      baseline.forEach(function(p){
+        if(!out(p)) return;
+        var repl = null, i, c;
+        for(i=0;i<depth.length && !repl;i++){ c=depth[i];
+          if(!baseSet[c.idx] && !out(c) && !starterSet[c.idx] && c.pos===p.pos) repl=c; }
+        if(!repl){ var bestOvr = -1;
+          for(i=0;i<depth.length;i++){ c=depth[i];
+            if(!baseSet[c.idx] && !out(c) && !starterSet[c.idx] && ovrOf(c)>bestOvr){ bestOvr = ovrOf(c); repl = c; } } }
+        if(repl){ starterSet[repl.idx]=1; starters.push(repl); subs.push([repl, p]); }
+      });
+      /* 极端情况(健康球员不足):按深度序把剩余健康球员补进首发组,保证分组展示不缺位;模拟分钟另有兜底 */
+      for(var k=0;k<depth.length && starters.length<5;k++){ var c3=depth[k];
+        if(!out(c3) && !starterSet[c3.idx]){ starterSet[c3.idx]=1; starters.push(c3); } }
+      return { depth: depth, baseline: baseline, starters: starters, subs: subs, baseSet: baseSet, starterSet: starterSet };
+    }
     function activeRoster(team){
       var act = [];
       team.players.forEach(function(p){
@@ -1200,10 +1233,16 @@
         team.players.forEach(function(p){ if(!p.outSeason && act.indexOf(p)<0) act.push(p); });
         act = act.slice(0, Math.max(5, act.length));
       }
-      /* 分钟:按 baseMin 分配,缺阵者的时间按比例摊给在场球员 */
-      var totBase = 0; act.forEach(function(p){ totBase += p.baseMin; });
+      /* 分钟:按有效分钟分配。基线首发伤停时,顶替者继承伤员的首发量级分钟(取两者较大值),
+         其余健康球员仍按 baseMin;替补伤停不改变任何人的有效分钟,其时间照旧按比例摊给在场球员。
+         伤员本人不在出场名单里,分钟恒为 0;伤愈后 computeLineup 不再产生顶替关系,分钟自动回基线。 */
+      var lu = computeLineup(team);
+      var eff = {};
+      team.players.forEach(function(p){ eff[p.idx] = p.baseMin; });
+      lu.subs.forEach(function(pair){ eff[pair[0].idx] = Math.max(eff[pair[0].idx], pair[1].baseMin); });
+      var totBase = 0; act.forEach(function(p){ totBase += eff[p.idx]; });
       act.forEach(function(p){
-        var m = totBase>0 ? p.baseMin/totBase*240 : 24;
+        var m = totBase>0 ? eff[p.idx]/totBase*240 : 24;
         if(p.cap!=null) m = Math.min(m, p.cap);
         p.gmin = Math.max(0, Math.round(m));
       });
@@ -1346,7 +1385,7 @@
           p.injTotal = p.miss;
           if(team.id===S.userId){
             S.news.push("🚑 " + p.name + " 受伤：" + p.injName + "，将缺阵约 " + p.miss + " 场。");
-            /* 只收集不立即弹:等模拟停靠点(按月/整段模拟结束、季后赛每场赛后)由 renderModal 合并成一个弹窗 */
+            /* 只收集不立即弹:模拟循环(常规赛逐轮/季后赛逐场)每步结束检查本队列,一旦非空立即暂停并由 renderModal 合并成一个弹窗 */
             if(!S.pendingInjuries) S.pendingInjuries = [];
             S.pendingInjuries.push({ idx: p.idx, name: p.name, pos: p.pos, inj: p.injName, miss: p.injTotal });
           }
@@ -1395,10 +1434,28 @@
     }
 
     /* ---------- 按月推进 ---------- */
+    /* ---------- 可中断/可恢复的模拟计划 ----------
+       所有模拟指令(常规赛按月/到截止日/打完常规赛、季后赛模拟本轮)都先落成 S.simPlan 再由
+       runSimPlan 逐场推进:每打完一轮(常规赛)/一场(季后赛系列赛)检查自家新伤队列,
+       非空就立即暂停——已打场次全部落盘、计划原样保留在 S.simPlan 里随存档走;
+       弹窗点「继续模拟」按原计划从暂停点续跑(途中再伤再暂停),点「停止模拟」才丢弃计划。
+       暂停时刷新/重开:存档恢复进度与计划,但不自动执行,等玩家点按钮。 */
     function simRounds(toRound){
-      toRound = Math.min(toRound, seasonGames());
+      S.simPlan = { kind: "rounds", target: Math.min(toRound, seasonGames()) };
+      runSimPlan();
+    }
+    function runSimPlan(){
+      var plan = S.simPlan;
+      if(plan){
+        if(plan.kind==="rounds") runRoundsPlan(plan);
+        else if(plan.kind==="poRound") runPoRoundPlan(plan);
+      }
+      render();
+      if(S.view==="playoffs" || S.view==="awards" || S.view==="regresult" || S.view==="seasonresult") window.scrollTo(0,0);
+    }
+    function runRoundsPlan(plan){
       var startCur = S.cur;
-      while(S.cur < toRound){
+      while(S.cur < plan.target){
         var games = S.schedule[S.cur];
         S.teams.forEach(rollInjuries);
         for(var i=0;i<games.length;i++){
@@ -1416,10 +1473,11 @@
           S.news.push("⏰ 交易截止日已过，本赛季名单锁定。接下来就是冲刺季后赛了。");
         }
         if(S.cur===asgRound() && !S.asgDone){ computeAllStar(); }
+        if(S.pendingInjuries && S.pendingInjuries.length) break; /* 自家新伤:本轮打完立即暂停,计划保留 */
       }
       /* 战术熟练度:按实际打完的轮数折算(整月约 14 轮 = +5),分段模拟与整段模拟同口径——
          旧口径按「调用次数×跨月数」加成,同月内反复点小步模拟能刷熟练度、与整段模拟结果不一致。
-         小数部分存 profFrac,整数部分写回 prof,多次小步累积不丢精度 */
+         小数部分存 profFrac,整数部分写回 prof,多次小步累积不丢精度;因伤暂停/续跑同为分段,口径一致 */
       var playedRounds = S.cur - startCur;
       if(playedRounds>0){
         var ut=userTeam();
@@ -1432,6 +1490,34 @@
       checkTradeRequests();
       if(S.cur<deadlineRound()) maybeGenerateOffers();
       if(S.cur>=seasonGames() && !S.po) buildPlayoffs();
+      if(S.cur >= plan.target) S.simPlan = null; /* 只有真正打到目标才清计划;因伤暂停时保留供续跑/存档恢复 */
+    }
+    function runPoRoundPlan(plan){
+      var sr = null;
+      if(S.po && S.po.rounds) S.po.rounds.forEach(function(x){ if(x.id===plan.srId) sr = x; });
+      if(sr && !sr.done){
+        var guard = 0;
+        while(!sr.done && guard++<7){
+          simSeriesGame(sr);
+          if(S.pendingInjuries && S.pendingInjuries.length) break; /* 自家新伤:本场打完立即暂停 */
+        }
+        if(!sr.done) return; /* 暂停:计划保留,CPU 系列赛留到继续时再推进 */
+        if(S.pendingInjuries && S.pendingInjuries.length) return; /* 本系列赛刚打完但有新伤:先弹窗,继续时再推进 CPU */
+      }
+      advanceCpuSeries();
+      S.simPlan = null;
+    }
+    /* 伤病弹窗·继续模拟:清掉已确认的伤情队列,按 S.simPlan 原指令从暂停点续跑 */
+    function resumeInjuryPause(){
+      S.pendingInjuries = [];
+      if(S.simPlan) runSimPlan();
+      else render();
+    }
+    /* 伤病弹窗·停止模拟:丢弃未完成计划,停在当前进度(已模拟场次已落盘) */
+    function stopInjuryPause(){
+      S.pendingInjuries = [];
+      S.simPlan = null;
+      render();
     }
     function tradeOpen(){
       if(!S) return false;
@@ -3067,7 +3153,7 @@
       sr.games.push({ h:homeId, a:awayId, hs:g.hs, as:g.as, ot:g.ot||0,
         hLines:g.hLines, aLines:g.aLines });
       /* 季后赛与常规赛同一套伤病推进:每打一场,双方走一次 rollInjuries——伤停场次 -1(小伤不会废掉整个季后赛),
-         同时玻璃人按同一概率可能添新伤;自家新伤进 pendingInjuries,赛后停靠点合并弹窗告知 */
+         同时玻璃人按同一概率可能添新伤;自家新伤进 pendingInjuries,模拟循环本场后检查到即暂停弹窗 */
       [homeId, awayId].forEach(function(tid){ var tm = teamById(tid); if(tm) rollInjuries(tm); });
       if(sr.hw===4 || sr.lw===4){
         sr.done = true; sr.winner = sr.hw===4? sr.hi : sr.lo;
@@ -3264,7 +3350,8 @@
     }
     function statusChip(p){
       if(p.outSeason) return " <span class='chip hot'>赛季报销</span>";
-      if(p.miss>0) return " <span class='chip hot'>伤停 "+p.miss+" 场"+(p.injName ? " · "+esc(p.injName) : "")+"</span>";
+      /* 伤停标签:剩余场次与 p.miss 同源(逐场递减),伤愈自动消失;伤名跟在标签后小字显示 */
+      if(p.miss>0) return " <span class='chip hot'>🚑 伤停 · 还剩 "+p.miss+" 场</span>"+(p.injName ? " <span class='mut small'>"+esc(p.injName)+"</span>" : "");
       if(p.av!=null) return " <span class='chip'>出战受限</span>";
       if(p.cap!=null) return " <span class='chip'>限时 "+p.cap+" 分钟</span>";
       return "";
@@ -3368,6 +3455,7 @@
         syncCap(); /* 老存档按其当前赛季年份取帽 */
         if(!S.tradeSel) resetTradeSel();
         if(!S.adUse) S.adUse = {}; /* 广告计数迁移:老存档没有此字段,补空对象,已用次数按 0 算 */
+        if(S.simPlan===undefined) S.simPlan = null; /* 模拟计划迁移:老存档无此字段=无未完成计划;暂停中的存档则原样恢复计划与进度,不自动执行 */
         repairAllIdx(); /* 旧存档可能已有同队 idx 重号(跨队流动造成),加载时修复,避免续约谈判串人 */
         migratePicks(); /* 旧存档没有具体年份选秀权:补建资产并把笼统的 pickOwner 映射到最近年份首轮签 */
         /* 伤病字段迁移:老存档球员没有 injName/injTotal——已有 miss 的按剩余场次补一个同档伤名,
@@ -3714,9 +3802,7 @@
     }
     function toggleGame(key){ S.openGame = S.openGame===key? null : key; render(); }
     function simTo(target){
-      simRounds(target);
-      render();
-      if(S.view==="playoffs" || S.view==="awards" || S.view==="regresult" || S.view==="seasonresult") window.scrollTo(0,0);
+      simRounds(target); /* 落成计划并执行(runSimPlan 内含 render 与视图滚动),途中自家新伤会暂停弹窗 */
     }
     function boxHtml(team, lines){
       if(!lines) return "";
@@ -3749,20 +3835,33 @@
       var totMin = 0; ut.players.forEach(function(p){ totMin+=p.baseMin; });
       var focusOpts = "<option value='-1'>自动（队内最强）</option>" + ut.players.map(function(p){
         return "<option value='"+p.idx+"' "+(ut.focus===p.idx?"selected":"")+">"+esc(p.name)+"</option>"; }).join("");
-      var rows = ut.players.slice().sort(function(a,b){ return b.baseMin-a.baseMin || ovrOf(b)-ovrOf(a); }).map(function(p){
+      /* 名单分两组:当前实际首发五人(含伤病顶替后的结果)与替补组(其余健康球员 + 伤停球员),
+         组内排序沿用现行口径(轮换分钟降序、同分钟按总评)。顶替关系双向标注:
+         顶替者行尾注「顶替 X 首发」,伤停的基线首发在替补组里注「原首发」,伤愈回归后自动消失 */
+      var lu = computeLineup(ut);
+      var subForWhom = {};
+      lu.subs.forEach(function(pair){ subForWhom[pair[0].idx] = pair[1]; });
+      function rowFor(p){
         var g = p.st.gp;
         var avg = g? ("场均 "+fmt(p.st.pts/g)+" 分 · "+fmt(p.st.reb/g)+" 板 · "+fmt(p.st.ast/g)+" 助 · 出场 "+g+" 场") : "尚未出场";
         var dims = p.d.map(function(v,i){ return "<div class='dim'><span>"+DIMN[i]+"</span><b class='num'>"+v+"</b></div>"; }).join("");
         var fg = fitGrade(fitScore(p, ut.tactic));
+        var note = "";
+        if(subForWhom[p.idx]) note = " <span class='mut small'>顶替 "+esc(subForWhom[p.idx].name)+" 首发</span>";
+        else if(p.miss>0 && lu.baseSet[p.idx]) note = " <span class='mut small'>原首发</span>";
         return "<div class='prow'><div>"
-          + "<span class='pname'>"+esc(p.name)+"</span> <span class='pill pill-pos'>"+p.pos+"</span> <span class='pmeta'>"+p.age+" 岁</span>"+traitsHtml(p)+statusChip(p)+moodHtml(p)
+          + "<span class='pname'>"+esc(p.name)+"</span> <span class='pill pill-pos'>"+p.pos+"</span> <span class='pmeta'>"+p.age+" 岁</span>"+traitsHtml(p)+statusChip(p)+note+moodHtml(p)
           + contractHtml(p)
           + "<div class='dims'>"+dims+"</div>"
           + "<div class='pmeta' style='margin-top:5px'>"+avg+"</div></div>"
           + "<div style='text-align:right'><div class='rowflex' style='justify-content:flex-end'><span class='num' style='font-size:24px;font-weight:700'>"+ovrOf(p)+"</span>"
           + "<span class='fit "+fg+"' title='当前战术适配'>"+fg+"</span></div>"
           + "<div class='stepper' style='margin-top:6px'><button data-act='chmin' data-a1='"+p.idx+"' data-a2='-2'>−</button><span class='mv'>"+p.baseMin+" 分</span><button data-act='chmin' data-a1='"+p.idx+"' data-a2='2'>+</button></div></div></div>";
-      }).join("");
+      }
+      var sortedAll = ut.players.slice().sort(function(a,b){ return b.baseMin-a.baseMin || ovrOf(b)-ovrOf(a); });
+      var starterRows = sortedAll.filter(function(p){ return !!lu.starterSet[p.idx]; }).map(rowFor).join("");
+      var benchRows = sortedAll.filter(function(p){ return !lu.starterSet[p.idx]; }).map(rowFor).join("");
+      var starterCount = sortedAll.filter(function(p){ return !!lu.starterSet[p.idx]; }).length;
       var head = "<h1>👥 球队 · "+esc(ut.cn)+"</h1>"
         + "<div class='rtabs'>"
         + "<button class='"+(rosterTab==="roster"?"on":"")+"' data-act='rtab' data-a1='roster'>👥 阵容</button>"
@@ -3790,8 +3889,11 @@
       }
       return head
         + "<h2>轮换与分钟</h2><div class='card'>"
-        + "<p class='sub' style='margin-top:0'>全队总分钟 "+totMin+" / 240"+(totMin!==240?"（不等于 240 时模拟时按比例折算）":"")+"。分钟只影响数据产量和出场机会，本游戏不设体力系统。</p>"
-        + rows + "</div>";
+        + "<p class='sub' style='margin-top:0'>全队总分钟 "+totMin+" / 240"+(totMin!==240?"（不等于 240 时模拟时按比例折算）":"")+"。分钟只影响数据产量和出场机会，本游戏不设体力系统。首发伤停时，同位置替补自动顶入首发并获得首发量级分钟；伤愈后自动回归原首发，不用手动调整。</p>"
+        + "<div class='lgroup'>🏀 首发阵容<span class='cnt'>"+starterCount+" 人</span></div>"
+        + starterRows
+        + "<div class='lgroup'>🪑 替补阵容<span class='cnt'>"+(sortedAll.length-starterCount)+" 人</span></div>"
+        + benchRows + "</div>";
     }
 
     /* ---------- 联盟 ---------- */
@@ -4004,13 +4106,12 @@
 
     /* ---------- 季后赛用户场次 & 关键球 ---------- */
     /* 模拟本轮:用当前战术/防守/主攻点一次性打完当前整个系列赛;
-       全部走 simSeriesGame 的引擎直打,天王山/抢七的关键球抉择不弹框、自动执行,不会卡住整轮模拟 */
+       全部走 simSeriesGame 的引擎直打,天王山/抢七的关键球抉择不弹框、自动执行,不会卡住整轮模拟;
+       落成 simPlan 交 runSimPlan 逐场推进:途中自家新伤立即暂停弹窗,继续/停止口径与常规赛一致 */
     function playUserSeriesRound(){
       var sr = currentUserSeries(); if(!sr) return;
-      var guard = 0;
-      while(!sr.done && guard++<7){ simSeriesGame(sr); }
-      advanceCpuSeries();
-      render();
+      S.simPlan = { kind: "poRound", srId: sr.id };
+      runSimPlan();
     }
     /* 广告点位·关键场直胜:仅天王山(大比分 2-2 的第 5 场)/抢七(3-3 的第 7 场)、
        且该场未打时可用,每赛季上限见 AD_CONFIG.winPerSeason,用完按钮消失。
@@ -4110,18 +4211,32 @@
       var m = document.getElementById("modal");
       var pc = S && S.pendingClutch;
       if(!pc){
-        /* 伤病聚合弹窗:一段模拟里新发生的自家伤病合并成一个弹窗集中展示(多人受伤列清单,一人一条),
-           不逐人弹、不连环弹;关键球弹窗优先,关掉后才轮到它。关掉即清空队列,同一伤病不重复弹 */
+        /* 伤病即时中断弹窗:模拟途中自家出现新伤,循环已在该场/该轮后暂停,本弹窗合并展示
+           (同场多人一弹,列全姓名/位置/伤名/预计伤停,并逐人附阵容自动调整结果);
+           关键球弹窗优先,关掉后才轮到它。有未完成计划时给「继续模拟/停止模拟」两按钮,
+           无计划(模拟本场等单场指令已打完)时只给确认按钮 */
         if(S && S.pendingInjuries && S.pendingInjuries.length){
+          var utI = null, luI = null, replName = {};
+          try{ utI = userTeam(); luI = computeLineup(utI); }catch(e){}
+          if(luI) luI.subs.forEach(function(pair){ replName[pair[1].idx] = pair[0].name; });
           var injRows = S.pendingInjuries.map(function(it){
-            return "<div class='kv'><span><b>"+esc(it.name)+"</b> <span class='mut'>"+esc(it.pos)+"</span></span>"
+            var adj;
+            if(replName[it.idx]) adj = "🏀 阵容调整：" + esc(replName[it.idx]) + " 已顶替进入首发";
+            else if(luI && luI.baseSet[it.idx]) adj = "🏀 阵容调整：首发已按深度自动补位";
+            else adj = "替补伤停，首发阵容不变";
+            return "<div class='kv'><span><b>"+esc(it.name)+"</b> <span class='mut'>"+esc(it.pos)+"</span><br><span class='mut small'>"+adj+"</span></span>"
               + "<span style='text-align:right'><b class='bad'>"+esc(it.inj)+"</b><br><span class='mut small'>预计伤停 "+it.miss+" 场</span></span></div>";
           }).join("");
+          var paused = !!S.simPlan;
+          var injBtns = paused
+            ? "<div style='display:flex;gap:8px;margin-top:12px'><button class='btn big' style='flex:1' data-act='injstop'>停止模拟</button>"
+              + "<button class='btn pri big' style='flex:1' data-act='injresume'>继续模拟</button></div>"
+            : "<button class='btn pri big' style='width:100%;margin-top:12px' data-act='injstop'>知道了</button>";
           m.innerHTML = "<div class='mback'><div class='mbox'><span class='chip hot'>伤病报告</span>"
             + "<h2 style='margin:8px 0 2px'>🚑 球员受伤（"+S.pendingInjuries.length+" 人）</h2>"
-            + "<p class='sub' style='margin:0 0 6px'>以下球员在刚刚的比赛中受伤，伤停期间不会出场；伤愈复出时会在联盟动态里通知你。</p>"
+            + "<p class='sub' style='margin:0 0 6px'>"+(paused ? "模拟已暂停在当前进度。" : "")+"以下球员在刚刚的比赛中受伤，伤停期间不会出场；首发空缺已按下行方式自动顶替，伤愈后自动回归原首发。伤愈复出时会在联盟动态里通知你。</p>"
             + injRows
-            + "<button class='btn pri big' style='width:100%;margin-top:12px' data-act='injclose'>知道了</button></div></div>";
+            + injBtns + "</div></div>";
           return;
         }
         /* 被淘汰/无缘季后赛的结果告知弹窗(关键球弹窗优先,关掉后才轮到它) */
@@ -4815,7 +4930,9 @@
       else if(act==="advance") advanceAndRender();
       else if(act==="closeclutch") closeClutch();
       else if(act==="elimclose"){ S.elimPending = false; if(S.view!=="awards") S.view = "playoffs"; render(); window.scrollTo(0,0); }
-      else if(act==="injclose"){ S.pendingInjuries = []; render(); }
+      else if(act==="injresume") resumeInjuryPause();
+      else if(act==="injstop") stopInjuryPause();
+      else if(act==="injclose") stopInjuryPause(); /* 旧版单按钮弹窗兼容 */
       else if(act==="clutchatk") resolveClutchAttack(parseInt(a1,10), parseInt(a2,10));
       else if(act==="clutchdef") resolveClutchDefend(a1);
       else if(act==="restart") restart();
@@ -4875,6 +4992,8 @@
     document.addEventListener("visibilitychange", function(){ if(document.visibilityState === "hidden") persistSave(); });
     /* 双保险:万一有漏网的内联 handler,函数也能从全局找到 */
     window.chooseTeam = chooseTeam; window.setView = setView; window.simTo = simTo;
+    window.runSimPlan = runSimPlan; window.resumeInjuryPause = resumeInjuryPause; window.stopInjuryPause = stopInjuryPause;
+    window.computeLineup = computeLineup;
     window.toggleGame = toggleGame; window.setTactic = setTactic; window.setDefStrat = setDefStrat;
     window.chMin = chMin; window.setFocus = setFocus; window.playUserSeriesGame = playUserSeriesGame;
     window.advanceAndRender = advanceAndRender; window.closeClutch = closeClutch;
