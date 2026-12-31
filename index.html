@@ -117,6 +117,18 @@
       .simbtns{ display:flex; gap:8px; flex-wrap:wrap; }
       .prog{ height:8px; background:var(--panel2); border-radius:99px; overflow:hidden; border:1px solid var(--line); }
       .prog i{ display:block; height:100%; background:var(--acc); }
+      /* ---------- 赛季进程圆圈阵列:一轮一圈,白=未赛 / 绿=胜 / 红=负 ---------- */
+      .dots{ display:flex; flex-wrap:wrap; gap:4px; margin:3px 0 5px; max-width:100%; }
+      .dot{ width:11px; height:11px; border-radius:50%; flex:none; box-sizing:border-box; }
+      .dot.up{ background:#ffffff; border:1.5px solid #b8c4d2; }
+      .dot.w{ background:var(--good); border:1.5px solid var(--good); }
+      .dot.l{ background:var(--bad); border:1.5px solid var(--bad); }
+      @media (prefers-color-scheme: dark){
+        .dot.up{ background:#ffffff; border-color:#8fa3b8; }
+      }
+      .dots-legend{ display:flex; gap:14px; flex-wrap:wrap; align-items:center; font-size:12px; color:var(--mut); margin:0; }
+      .dots-legend span{ display:inline-flex; align-items:center; gap:5px; }
+      .dots-legend .dot{ width:9px; height:9px; }
       .news li{ margin:4px 0; }
       .gline{ display:flex; align-items:center; gap:8px; padding:7px 0; border-bottom:1px solid var(--line); font-size:13.5px; }
       .gline:last-child{ border-bottom:0; }
@@ -1040,7 +1052,7 @@
         runId: "r" + Date.now().toString(36) + Math.floor(Math.random()*1679616).toString(36),
         userId: userId, teams: buildTeams(), cur: 0,
         seasonIdx: 0, totalGames: SEASONS[0].games, history: [],
-        schedule: null, news: [], userGames: [], monthNotes: [],
+        schedule: null, news: [], userGames: [], gameResults: [], monthNotes: [],
         asg: null, asgDone: false, deadlineHit: false,
         po: null, awards: null, view: "hub", poSel: null, pendingClutch: null,
         simLog: [], offers: [], tradeLog: [], regSummaryShown: false,
@@ -1167,7 +1179,7 @@
       S.pendingTalk = null; S.neg = null;
       S.elim = null; S.elimPending = false; S.pendingInjuries = []; S.simPlan = null;
       S.cur = 0; S.schedule = buildSchedule();
-      S.userGames = []; S.asg = null; S.asgDone = false;
+      S.userGames = []; S.gameResults = []; S.asg = null; S.asgDone = false;
       S.deadlineHit = false; S.po = null; S.awards = null;
       S.offers = []; S.regSummaryShown = false; S.champSeen = false;
       S.phase = "season"; S.draft = null;
@@ -1190,6 +1202,63 @@
       if(S.po) return "季后赛";
       if(S.cur>=seasonGames()) return "常规赛结束";
       return MONTHS[monthOf(S.cur)].n + " · 已打 " + S.cur + "/" + seasonGames() + " 轮";
+    }
+    /* ---------- 逐场结果序列(圆圈阵列数据源) ----------
+       S.gameResults:长度=本季总轮数的数组,下标=轮次(0起),值 'W'/'L'/null(未赛)。
+       新比赛在 runRoundsPlan 里逐轮写入,随存档持久化(userGames 只留最近 30 场,不足以画满全季)。
+       老存档没有此字段(或不完整)时兜底重建:先用已存的 gameResults 与 userGames(带 round 与比分,
+       最多最近 30 场)还原能确定的轮次,再把剩余已打轮次按球队总胜/负数补齐——
+       先补足尚缺的胜场数、其余为负场——保证绿点数=总胜场、红点数=总负场、绿+红=已打轮数,
+       总数永不画错;无法确定具体顺序的早期轮次只能保证总数对、顺序为近似(已知的轮次顺序准确)。 */
+    function ensureGameResults(){
+      if(!S) return [];
+      var total = seasonGames();
+      var cur = Math.max(0, Math.min(S.cur||0, total));
+      var ut = null; try{ ut = userTeam(); }catch(e){}
+      var totalW = ut ? (ut.w||0) : 0, totalL = ut ? (ut.l||0) : 0;
+      var arr = Array.isArray(S.gameResults) ? S.gameResults.slice(0, total) : [];
+      while(arr.length < total) arr.push(null);
+      for(var i=0;i<total;i++){ if(arr[i]!=="W" && arr[i]!=="L") arr[i]=null; }
+      var filledW=0, filledL=0, filled=0;
+      for(var j=0;j<cur;j++){ if(arr[j]==="W"){ filledW++; filled++; } else if(arr[j]==="L"){ filledL++; filled++; } }
+      if(filled===cur && filledW===totalW && filledL===totalL){
+        for(var k=cur;k<total;k++) arr[k]=null;
+        S.gameResults = arr;
+        return arr;
+      }
+      var known = {};
+      (S.userGames||[]).forEach(function(g){
+        if(!g || typeof g.round!=="number" || g.round<0 || g.round>=cur) return;
+        if(g.h!==S.userId && g.a!==S.userId) return;
+        var mine = g.h===S.userId ? g.hs : g.as, theirs = g.h===S.userId ? g.as : g.hs;
+        known[g.round] = mine>theirs ? "W" : "L";
+      });
+      for(var r=0;r<cur;r++){ if(arr[r]==="W" || arr[r]==="L") known[r]=arr[r]; }
+      var kW=0, kL=0;
+      Object.keys(known).forEach(function(key){ if(known[key]==="W") kW++; else kL++; });
+      if(kW>totalW || kL>totalL || (kW+kL)>cur){ known={}; kW=0; kL=0; }
+      var rebuilt = [];
+      for(var n=0;n<total;n++) rebuilt.push(null);
+      Object.keys(known).forEach(function(key){ rebuilt[+key]=known[key]; });
+      var unknownRounds=[];
+      for(var u=0;u<cur;u++){ if(!known[u]) unknownRounds.push(u); }
+      var wLeft = Math.max(0, Math.min(totalW-kW, unknownRounds.length));
+      for(var v=0;v<unknownRounds.length;v++){ rebuilt[unknownRounds[v]] = v<wLeft ? "W" : "L"; }
+      S.gameResults = rebuilt;
+      return rebuilt;
+    }
+    function gameDotsHtml(){
+      var arr = ensureGameResults();
+      var total = seasonGames();
+      var dots = "";
+      for(var i=0;i<total;i++){
+        var v = arr[i];
+        var cls = v==="W" ? "w" : v==="L" ? "l" : "up";
+        var lab = v==="W" ? "胜" : v==="L" ? "负" : "未赛";
+        dots += "<span class='dot "+cls+"' title='第 "+(i+1)+" 轮 · "+lab+"'></span>";
+      }
+      return "<div class='dots' role='img' aria-label='赛季进程:已打 "+(S.cur||0)+" / "+total+" 轮'>"+dots+"</div>"
+        + "<p class='dots-legend'><span><span class='dot w'></span>胜</span><span><span class='dot l'></span>负</span><span><span class='dot up'></span>未赛</span></p>";
     }
 
     /* ---------- 出场名单与分钟 ---------- */
@@ -1461,6 +1530,9 @@
         for(var i=0;i<games.length;i++){
           var g = simGame(games[i][0], games[i][1]);
           if(g.h===S.userId || g.a===S.userId){
+            if(!Array.isArray(S.gameResults)) S.gameResults = [];
+            var mineScore = g.h===S.userId ? g.hs : g.as, theirScore = g.h===S.userId ? g.as : g.hs;
+            S.gameResults[S.cur] = mineScore>theirScore ? "W" : "L";
             S.userGames.unshift({ round:S.cur, h:g.h, a:g.a, hs:g.hs, as:g.as, ot:g.ot,
               hLines:g.hLines, aLines:g.aLines });
             if(S.userGames.length>30) S.userGames.pop();
@@ -3455,6 +3527,7 @@
         syncCap(); /* 老存档按其当前赛季年份取帽 */
         if(!S.tradeSel) resetTradeSel();
         if(!S.adUse) S.adUse = {}; /* 广告计数迁移:老存档没有此字段,补空对象,已用次数按 0 算 */
+        try{ ensureGameResults(); }catch(e){ if(!Array.isArray(S.gameResults)) S.gameResults = []; } /* 逐场结果序列迁移:老存档无此字段时按 userGames+总胜负兜底重建(见 ensureGameResults 注释),保证圆圈总数与 W-L 一致 */
         if(S.simPlan===undefined) S.simPlan = null; /* 模拟计划迁移:老存档无此字段=无未完成计划;暂停中的存档则原样恢复计划与进度,不自动执行 */
         repairAllIdx(); /* 旧存档可能已有同队 idx 重号(跨队流动造成),加载时修复,避免续约谈判串人 */
         migratePicks(); /* 旧存档没有具体年份选秀权:补建资产并把笼统的 pickOwner 映射到最近年份首轮签 */
@@ -3792,7 +3865,7 @@
       return "<h1>"+esc(ut.cn)+"</h1>"
         + "<p class='sub'>总经理兼教练 · 当前战术【"+TACTICS[ut.tactic].name+"】熟练度 "+ut.prof[ut.tactic]+" · 进攻评分 "+fmt(r.off,0)+" / 防守评分 "+fmt(r.def,0)+" / 篮板 "+fmt(r.reb,0)+"</p>"
         + "<div class='card simbox'><div class='rowflex'><b>赛季进程</b><span class='sub'>已打 "+S.cur+" / "+total+" 轮</span><span class='spacer'></span><span class='sub'>"+esc(phaseLabel())+"</span></div>"
-        + "<div class='prog'><i style='width:"+pct+"%'></i></div>" + btns
+        + gameDotsHtml() + btns
         + (S.cur<deadlineRound() ? "<p class='sub' style='margin:0'>停靠点上可以去「球队」页改战术、轮换，去「交易」页谈一口价交易；1 月底截止后名单锁定。</p>"
                                  : S.cur<total ? "<p class='sub' style='margin:0'>交易截止日已过，名单锁定。冲刺季后赛席位。</p>" : "")
         + "</div>"
