@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" href="data:," />
-    <title>篮球经理 · 模拟引擎原型</title>
+    <title>篮球经理</title>
     <style>
       button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
       body { padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)); }
@@ -1364,7 +1364,9 @@
       var hPts = Math.round(poss*hPPP*gauss(1,0.09));
       var aPts = Math.round(poss*aPPP*gauss(1,0.09));
       var ot=0;
-      while(hPts===aPts){ ot++; hPts+=ri(3,10); aPts+=ri(3,10); }
+      while(hPts===aPts && ot<5){ ot++; hPts+=ri(3,10); aPts+=ri(3,10); }
+      if(hPts===aPts){ /* 与关键球同口径:加时上限后仍平分,绝杀分定胜负,禁止平分比分落入胜负判定 */
+        if(Math.random()<0.5) hPts+=2; else aPts+=2; }
       var hLines=allocStats(H,hAct,hPts,aR.reb,hR.reb);
       var aLines=allocStats(A,aAct,aPts,hR.reb,aR.reb);
       if(!opts.noCommit){
@@ -3007,13 +3009,15 @@
       var champ = teamById(finalSeries.winner);
       var tot = {};
       finalSeries.games.forEach(function(g){
-        [g.hLines, g.aLines].forEach(function(lines){
-          if(!lines) return;
-          Object.keys(lines).forEach(function(k){
-            var L=lines[k]; if(!L||L.min<=0) return;
-            tot[k]=tot[k]||{p:null,v:0};
-            tot[k].v += L.pts + 0.85*L.reb + 1.25*L.ast + 1.3*(L.stl+L.blk);
-          });
+        /* 只累加冠军队一侧的数据行:旧口径把两队 lines 按队内 idx 合并进同一个 tot,
+           两队 idx 必然同号重叠,对手数据会被并进冠军队球员头上(FMVP 串人)。
+           FMVP 只在冠军队内评,取冠军队一侧 lines 即天然按「球队+idx」身份隔离 */
+        var lines = g.h===champ.id ? g.hLines : g.aLines;
+        if(!lines) return;
+        Object.keys(lines).forEach(function(k){
+          var L=lines[k]; if(!L||L.min<=0) return;
+          tot[k]=tot[k]||{p:null,v:0};
+          tot[k].v += L.pts + 0.85*L.reb + 1.25*L.ast + 1.3*(L.stl+L.blk);
         });
       });
       var best=null;
@@ -3066,7 +3070,7 @@
         }
         return teams;
       }
-      awards.allNba = allTeam(function(p){ return impact(p)*(0.8+0.4*(teamById(p.team).w/82)); }, [1,1,1]);
+      awards.allNba = allTeam(function(p){ var t=teamById(p.team); return impact(p)*(0.8+0.4*(t.w/Math.max(1,t.w+t.l))); }, [1,1,1]); /* 胜率口径与 mvpScore 统一用实际胜率:旧口径写死 /82,停摆季(66 场)同胜率会被系统性低估 */
       awards.allDef = allTeam(dpoyScore, [1,1]);
       /* 最佳新秀阵容:与最佳阵容同一构成口径(每阵 G/G/F/F/C + 不足时按数据补齐),只在新秀池内选;
          池子不足 10 人时第二阵人数随实有人数走,展示层会对空缺明确标注,不静默吞掉 */
@@ -3513,8 +3517,11 @@
         var html = "<div class='gline'><span class='chip "+(win?"":"hot")+"'>"+(win?"✓ 胜":"负")+"</span>"
           + "<span style='display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap'>"+badgeXxs(away)+"<span>"+esc(away.cn)+"</span><span class='mut'>@</span>"+badgeXxs(home)+"<span>"+esc(home.cn)+"</span></span>"
           + "<span class='spacer'></span><span class='sc num'>"+g.as+" : "+g.hs+(g.ot?" · 加时":"")+"</span>"
-          + "<button class='btn ghost small' data-act=\"toggle\" data-a1=\""+key+"\">"+(open?"收起":"数据")+"</button></div>";
-        if(open){
+          /* 存档瘦身只保留最近 3 场的逐场明细:无明细的旧比赛不渲染「数据」按钮,
+             免得点开是空白、看着像按钮坏了(明细与按钮一一对应) */
+          + ((g.hLines && g.aLines) ? "<button class='btn ghost small' data-act=\"toggle\" data-a1=\""+key+"\">"+(open?"收起":"数据")+"</button>" : "")
+          + "</div>";
+        if(open && g.hLines && g.aLines){
           html += "<div style='padding:6px 0 10px'>"+boxHtml(home, g.hLines)+boxHtml(away, g.aLines)+"</div>";
         }
         return html;
@@ -4078,8 +4085,11 @@
       var oLines = mergeLines(O, oAct, oL46, oScore-o46-playPts, uR.reb, oR.reb);
       if(playPts>0){
         var shooter = star;
-        if(pc.resolved===null && strat==="dbl" && playPts===3){
-          /* 可能是外线射手命中的空位三分 */
+        if(kick){
+          /* 包夹放空命中的是外线射手:这 3 分记到对方非 star 球员中三分最强者头上,
+             与文案「外线被放空,三分命中」的归属一致(旧口径记在 star 头上,射手白投) */
+          var kickCands = oAct.filter(function(p){ return p!==star; });
+          if(kickCands.length) shooter = kickCands.slice().sort(function(a,b){ return b.d[0]-a.d[0]; })[0];
         }
         if(oLines[shooter.idx]) oLines[shooter.idx].pts += playPts;
       }
