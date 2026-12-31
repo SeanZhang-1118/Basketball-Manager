@@ -977,7 +977,7 @@
             years: 2, salary: 0, pot: 0, askNoise: rnd(0.95,1.05),
             honors: { champ:0, mvp:0, fmvp:0, asg:0, allNba:0 }, peakOvr: 0, tenure: 0,
             mood: "安心", discontent: 0, talkSeason: -1, soothed: false, promise: null,
-            listed: false, tradeRequest: false, negClosed: "", grudge: false, prevTeam: null
+            listed: false, tradeRequest: false, negSeason: -1, prevTeam: null
           };
           var _o = ovrOf(pl);
           pl.peakOvr = _o;
@@ -1805,7 +1805,7 @@
       return retired;
     }
 
-    /* ================= 薪资谈判(1 次出价 + 1 次最终价抉择) ================= */
+    /* ================= 薪资谈判(一轮制:每名球员每个休赛期只谈一次,提交即定局) ================= */
     function demandOf(p){
       var o = ovrOf(p), ratio;
       if(o>=90) ratio=0.305; else if(o>=85) ratio=0.24; else if(o>=80) ratio=0.17;
@@ -1815,7 +1815,6 @@
       var tagC = 1 + (p.traits.indexOf("领袖")>=0?0.05:0) + (p.traits.indexOf("大心脏")>=0?0.03:0)
                    + (p.traits.indexOf("刺头")>=0?-0.05:0) + (p.traits.indexOf("玻璃人")>=0?-0.08:0);
       var ask = capFor() * ratio * ageC * potC * tagC * (p.askNoise||1); /* 要价标尺 = 当前赛季真实工资帽 */
-      if(p.grudge) ask *= 1.10; /* 续约窗口被晾过,回头再签要加价 */
       return Math.max(0.5, Math.round(ask*10)/10);
     }
     function demandYears(p){
@@ -1853,6 +1852,10 @@
       });
       if(S.neg && !negPlayer()) S.neg = null; /* 修复后旧谈判会话若对不上人,直接作废,免得面板挂着别人 */
     }
+    /* 一轮制防刷:谈判过的球员在「本休赛期」锁定。negSeason 记谈判发生时的 seasonIdx,
+       休赛期全程 seasonIdx 不变(续约→自由市场同属一个休赛期),下个休赛期 seasonIdx 已 +1,自动解锁。
+       老存档没有 negSeason 字段:undefined !== seasonIdx,天然未锁定,不会误伤。 */
+    function negLocked(p){ return !!p && p.negSeason === S.seasonIdx; }
     function negPlayer(){
       if(!S.neg) return null;
       if(S.neg.kind==="resign") return userTeam().players.filter(function(x){ return x.idx===S.neg.idx && x.name===S.neg.name; })[0]
@@ -1874,16 +1877,16 @@
       }
       if(!p) return;
       if(kind==="resign" && p.tradeRequest){ toast(p.name + " 已公开申请交易，拒绝续约谈判。"); return; }
-      if(p.negClosed===S.offPhase){ toast("本阶段他已经拒绝过谈判了，等下一阶段再试。"); return; }
+      if(negLocked(p)){ toast(p.name + " 本休赛期已经谈过了——每人每个休赛期只能谈一次。"); return; }
       var ask = demandOf(p);
       S.neg = { kind: kind, name: p.name, idx: p.idx, asking: ask, yearsExp: demandYears(p),
-        attempts: 0, counter: null, done: false, result: "", msg: "" };
+        done: false, result: "", msg: "" };
       S.negOffer = { salary: ask, years: demandYears(p) };
       render();
     }
     function doSign(p, sal, yrs){
       var ng = S.neg, U = userTeam();
-      p.salary = sal; p.years = yrs; p.grudge = false; p.negClosed = "";
+      p.salary = sal; p.years = yrs; p.negSeason = S.seasonIdx;
       p.askNoise = rnd(0.95,1.05);
       if(ng.kind==="fa"){
         S.faPool = S.faPool.filter(function(x){ return x!==p; });
@@ -1907,51 +1910,31 @@
     }
     function submitNegOffer(){
       var ng = S.neg, p = negPlayer();
-      if(!ng || !p || ng.done || ng.counter) return;
+      if(!ng || !p || ng.done) return;
       var off = S.negOffer.salary, yrs = S.negOffer.years, ask = ng.asking;
       if(capBlocked(off)){ toast("超工资帽了：自由签约不能超帽（年薪 1.2M 以内的底薪例外）。先降价或腾空间。"); return; }
-      ng.attempts++;
+      /* 一轮定局:真正提交即用掉本休赛期唯一一次机会(超帽被拦下不算提交,还没出价) */
+      p.negSeason = S.seasonIdx;
       if(off < ask*0.70){
-        p.negClosed = S.offPhase; ng.done = true; ng.result = "closed";
-        ng.msg = "这份报价不到他要价的 70%，被视为没诚意——他直接关门，本阶段不再谈。";
+        ng.done = true; ng.result = "closed";
+        ng.msg = "这份报价不到他要价的 70%，被视为没诚意——他直接拒绝。谈判只有一轮，本休赛期不能再和他谈。";
         S.news.push("🚪 " + p.name + " 觉得你的报价（" + fmt(off,1) + "M/年）太没诚意，谈判破裂。");
         render(); return;
       }
       var eff = off * (1 - 0.05*Math.abs(yrs - ng.yearsExp)); /* 年限每偏 1 年,等效年薪 -5% */
       var score = eff/ask + teamBonus() + (ng.kind==="resign" ? 0.05 : 0);
       var troub = p.traits.indexOf("刺头")>=0;
-      var accT = troub?0.95:1.0, cntT = troub?0.80:0.85;
+      var accT = troub?0.95:1.0; /* 接受阈值与旧制相同;旧制的中间档(还价区)在一轮制下直接拒绝 */
       if(score >= accT){
         doSign(p, off, yrs);
         var smsg = "✍️ " + (ng.kind==="fa" ? "签约达成" : "续约达成") + "：" + p.name + " · " + yrs + " 年 · 年薪 " + fmt(off,1) + "M";
         S.neg = null; /* 签成即关弹窗,回列表看结果;自由市场期间池子冻结,没人抢签 */
         toast(smsg);
         return;
-      } else if(score >= cntT){
-        ng.counter = { salary: Math.round(ask*rnd(1.0,1.04)*10)/10, years: ng.yearsExp };
-        ng.msg = "他没点头，但还了一个最终价（见下方）——一口价，只能接受或拒绝，没有第二次还价。";
-      } else {
-        p.negClosed = S.offPhase; ng.done = true; ng.result = "rejected";
-        ng.msg = "他拒绝了这份报价，本阶段进入冷却。" + (ng.kind==="resign" ? "自由市场阶段可以再谈一次（要价 +10%）。" : "");
-        S.news.push("❌ " + p.name + " 拒绝了你的报价（" + fmt(off,1) + "M × " + yrs + " 年）。");
       }
-      render();
-    }
-    function acceptCounter(){
-      var ng = S.neg, p = negPlayer();
-      if(!ng || !p || !ng.counter) return;
-      if(capBlocked(ng.counter.salary)){ toast("接受这个最终价会超工资帽，自由签约不能超帽（底薪例外）。"); return; }
-      var cyrs = ng.counter.years, csal = ng.counter.salary;
-      doSign(p, csal, cyrs);
-      var smsg = "✍️ " + (ng.kind==="fa" ? "签约达成" : "续约达成") + "：" + p.name + " · " + cyrs + " 年 · 年薪 " + fmt(csal,1) + "M（按他的最终价）";
-      S.neg = null; /* 签成即关弹窗,回列表看结果 */
-      toast(smsg);
-    }
-    function rejectCounter(){
-      var ng = S.neg, p = negPlayer();
-      if(!ng || !p) return;
-      p.negClosed = S.offPhase; ng.done = true; ng.result = "rejected"; ng.counter = null;
-      ng.msg = "你拒绝了他的最终价，谈判结束，本阶段冷却。";
+      ng.done = true; ng.result = "rejected"; /* 拒绝即终局状态(日后广告强签挂接点) */
+      ng.msg = "他拒绝了这份报价。谈判只有一轮，本休赛期不能再和他谈。" + (ng.kind==="resign" ? "窗口关闭后他会进入自由市场，本休赛期同样锁定。" : "他留在自由市场里，本休赛期同样锁定。");
+      S.news.push("❌ " + p.name + " 拒绝了你的报价（" + fmt(off,1) + "M × " + yrs + " 年）。");
       render();
     }
     function negStep(dir){
@@ -1976,7 +1959,7 @@
         while(T.players.length<TARGET && pool.length){
           var p = pool.shift();
           S.faPool = S.faPool.filter(function(x){ return x!==p; }); /* 出池即唯一归属,不会重复签同一人 */
-          p.team = T.id; p.prevTeam = null; p.grudge = false; p.negClosed = "";
+          p.team = T.id; p.prevTeam = null;
           p.salary = Math.round(demandOf(p)*rnd(1.0,1.05)*10)/10; p.years = demandYears(p);
           T.players.push(p);
           ensureIdx(T, p); /* AI 签人进队同样要保证 idx 队内唯一 */
@@ -2004,10 +1987,10 @@
       U.players.slice().forEach(function(p){
         if(p.years>0) return;
         U.players = U.players.filter(function(x){ return x!==p; });
-        p.team = "FA"; p.prevTeam = S.userId; p.grudge = true;
+        p.team = "FA"; p.prevTeam = S.userId;
         S.faPool.push(p); left.push(p.name);
       });
-      if(left.length) S.news.push("🚪 续约窗口关闭，没谈成的 " + left.join("、") + " 进入自由市场——自由市场期间名单冻结，没人能抢签，你可以慢慢挑、回头再谈（要价 +10%）。");
+      if(left.length) S.news.push("🚪 续约窗口关闭，没谈成的 " + left.join("、") + " 进入自由市场——自由市场期间名单冻结，没人能抢签；续约阶段已经谈过的本休赛期锁定，没谈过的还可以在自由市场谈一次。");
       else S.news.push("🚪 续约窗口关闭，你的到期球员都谈妥了。自由市场开启，去看看别队流出来的人。");
       S.neg = null;
       S.offPhase = "fa";
@@ -2752,7 +2735,7 @@
         years: 4, salary: Math.max(0.5, Math.round((5.2 - pickNo*0.14)*10)/10), pot: 0, askNoise: rnd(0.95,1.05),
         honors: { champ:0, mvp:0, fmvp:0, asg:0, allNba:0 }, peakOvr: 0, tenure: 0,
         mood: "安心", discontent: 0, talkSeason: -1, soothed: false, promise: null,
-        listed: false, tradeRequest: false, negClosed: "", grudge: false, prevTeam: null };
+        listed: false, tradeRequest: false, negSeason: -1, prevTeam: null };
       np.peakOvr = ovrOf(np);
       np.pot = pr.potTarget ? pr.potTarget : np.peakOvr + ri(4,12);
       while(t.players.some(function(x){ return x.idx===np.idx; })) np.idx++;
@@ -3230,6 +3213,13 @@
           if(p.miss>0 && !p.injName){ p.injName = injuryNameFor(p.miss); p.injTotal = p.miss; }
         }); });
         (S.faPool||[]).forEach(function(p){ if(p.injName===undefined) p.injName = null; if(p.injTotal===undefined) p.injTotal = 0; });
+        /* 谈判一轮制迁移:老存档球员没有 negSeason——旧制下本阶段已拒绝过(旧字段有值)的,
+           按「本休赛期已谈」锁定;其余置 -1 未谈。进行中的旧会话若还挂着旧制的还价数据,
+           一轮制下无此环节,按既有作废逻辑直接清掉,不报错。 */
+        function migNeg(p){ if(p.negSeason===undefined) p.negSeason = p.negClosed ? S.seasonIdx : -1; }
+        S.teams.forEach(function(t){ t.players.forEach(migNeg); });
+        (S.faPool||[]).forEach(migNeg);
+        if(S.neg && S.neg.counter) S.neg = null;
         return true;
       }catch(e){ return false; }
     }
@@ -4449,12 +4439,7 @@
         return html;
       }
       if(!p){ html += "<p class='sub' style='margin-top:10px'>这位球员已经不在名单里了。</p>"; return html; }
-      html += "<p class='sub' style='margin:6px 0'>总评 "+ovrOf(p)+" · "+p.age+" 岁 · 预计要价约 <b class='num'>"+fmt(lo,1)+"–"+fmt(hi,1)+"M</b>/年（精确要价不公开）· 期望年限 "+ng.yearsExp+" 年。规则是「1 次出价 + 最终价抉择」：低于要价 70% 直接关门；报价接近但没到位，他会还一个最终价，一口价只能接受或拒绝。</p>";
-      if(ng.counter){
-        html += "<div class='verdict no'>他的最终价：<b class='num'>"+fmt(ng.counter.salary,1)+"M/年 × "+ng.counter.years+" 年</b>，一口价。<br><span class='small'>"+esc(ng.msg)+"</span></div>"
-          + "<div class='simbtns' style='margin-top:10px'><button class='btn pri' data-act='negaccept'>接受最终价 · 签约</button><button class='btn' data-act='negreject'>拒绝</button></div>";
-        return html;
-      }
+      html += "<p class='sub' style='margin:6px 0'>总评 "+ovrOf(p)+" · "+p.age+" 岁 · 预计要价约 <b class='num'>"+fmt(lo,1)+"–"+fmt(hi,1)+"M</b>/年（精确要价不公开）· 期望年限 "+ng.yearsExp+" 年。规则是一轮定局：每名球员每个休赛期只能谈这一次，提交后他当场接受或拒绝，没有第二次出价；低于要价 70% 会被视为没诚意、直接拒绝。</p>";
       var yrOpts = [1,2,3,4,5].map(function(y){ return "<option value='"+y+"' "+(S.negOffer.years===y?"selected":"")+">"+y+" 年</option>"; }).join("");
       html += "<div class='rowflex'><b>你的报价</b><span class='stepper'><button data-act='negstep' data-a1='-1'>−</button><span class='mv'>"+fmt(S.negOffer.salary,1)+"M</span><button data-act='negstep' data-a1='1'>+</button></span>"
         + "<select class='sel' data-chg='negyears'>"+yrOpts+"</select>"
@@ -4514,7 +4499,7 @@
               return "<div class='kv'><span>第 "+r.pick+" 顺位</span><span>"+esc(r.team)+" · <b>"+esc(r.name)+"</b>"+(r.mine?"（你的选择）":"")+"</span></div>"; }).join("")
           + "<p class='sub' style='margin-bottom:0'>列出前 15 顺位和你选中的全部新秀，其余自动出结果。</p></div>";
         if(S.offPhase==="draft"){
-          html += "<div class='card' style='margin-top:12px'><b>选秀结束，下一步是独占续约窗口</b><p class='sub'>窗口里只有你能和自家到期球员谈；谈不成的，窗口一关就进自由市场（期间没人抢签，可以回头再谈）。点下方常驻按钮即可进入。</p></div>"
+          html += "<div class='card' style='margin-top:12px'><b>选秀结束，下一步是独占续约窗口</b><p class='sub'>窗口里只有你能和自家到期球员谈；谈判一轮定局、每人每个休赛期只能谈一次，续约没谈成的窗口一关就进自由市场（期间没人抢签，但本休赛期不能再谈）。点下方常驻按钮即可进入。</p></div>"
             + "<div class='offspacer'></div>"
             + "<div class='offbar'><div class='offbar-in'><div class='lbl'>选秀结束<span>下一步：独占续约窗口</span></div><button class='btn pri big' data-act='enterresign'>进入续约窗口 →</button></div></div>";
         }
@@ -4527,32 +4512,32 @@
         if(!exp.length){
           html += "<div class='card'><p class='sub' style='margin:0'>你队里没有合同到期的球员（或都谈完了），可以直接进入自由市场。</p></div>";
         } else {
-          html += "<div class='card'><p class='sub' style='margin-top:0'>合同到期的球员逐个谈：要价按总评档占工资帽比例 × 年龄/潜力/标签算，每人只有 1 次出价机会，没谈拢他会还一个最终价让你抉择。续约可以超工资帽。窗口关闭时还没留下的，全部进自由市场。</p>"
+          html += "<div class='card'><p class='sub' style='margin-top:0'>合同到期的球员逐个谈：要价按总评档占工资帽比例 × 年龄/潜力/标签算。谈判只有一轮——提交报价后他当场接受或拒绝，每人每个休赛期只能谈一次，谈过的（无论成败）本休赛期锁定。续约可以超工资帽。窗口关闭时还没留下的，全部进自由市场（本休赛期同样不能再谈）。</p>"
             + exp.map(function(p){
                 var lo = Math.round(demandOf(p)*0.88*10)/10, hi = Math.round(demandOf(p)*1.12*10)/10;
-                var dis = p.tradeRequest || p.negClosed==="resign";
+                var dis = p.tradeRequest || negLocked(p);
                 return "<div class='kv'><span><b>"+esc(p.name)+"</b> <span class='mut small'>"+p.pos+" · "+p.age+"岁 · 总评 "+ovrOf(p)+"</span>"+(p.tradeRequest?" <span class='chip hot'>已申请交易·拒谈</span>":"")+"</span>"
                   + "<span class='num'>要价约 "+fmt(lo,1)+"–"+fmt(hi,1)+"M · 期望 "+demandYears(p)+" 年</span>"
-                  + "<button class='btn small' data-act='negresign' data-a1='"+U.players.indexOf(p)+"' data-a2='"+esc(p.name)+"' "+(dis?"disabled":"")+">谈续约</button></div>"; }).join("")
+                  + "<button class='btn small' data-act='negresign' data-a1='"+U.players.indexOf(p)+"' data-a2='"+esc(p.name)+"' "+(dis?"disabled":"")+">"+(negLocked(p)?"已谈判":"谈续约")+"</button></div>"; }).join("")
             + "</div>";
         }
-        html += "<div class='card' style='margin-top:12px'><b>谈完了？</b><p class='sub'>关闭窗口后：没续成的自家球员进自由市场（回头再签要价 +10%），别队流出的球员也会一起进池。自由市场期间名单冻结，AI 不会抢签；各队会在你结束休赛期后从剩余球员里补齐阵容。点下方常驻按钮即可关闭窗口。</p></div>"
+        html += "<div class='card' style='margin-top:12px'><b>谈完了？</b><p class='sub'>关闭窗口后：没续成的自家球员进自由市场（续约阶段谈过的本休赛期锁定，没谈过的还可以在自由市场谈一次），别队流出的球员也会一起进池。自由市场期间名单冻结，AI 不会抢签；各队会在你结束休赛期后从剩余球员里补齐阵容。点下方常驻按钮即可关闭窗口。</p></div>"
           + "<div class='offspacer'></div>"
           + "<div class='offbar'><div class='offbar-in'><div class='lbl'>续约窗口<span>下一步：自由市场</span></div><button class='btn pri big' data-act='endresign'>结束续约窗口 · 进入自由市场 →</button></div></div>";
       }
       /* ---- 自由市场 ---- */
       if(S.offPhase==="fa"){
-        html += "<h2>🌊 自由市场</h2><div class='card'><p class='sub' style='margin:0'>全联盟到期球员都在这儿。规则：自由签约<b>不能超工资帽</b>（年薪 1.2M 内底薪例外）；谈判同样是 1 次出价 + 最终价抉择。<b>自由市场期间名单冻结</b>：没有球队会抢在你前面签人，名单里的人随时都能谈，慢慢挑。等你结束休赛期，AI 球队才会从剩下的人里补齐各自阵容。你队总薪资 "+fmt(payroll(U),1)+"M / 帽 "+fmt(SALARY_CAP,2)+"M。</p></div>";
+        html += "<h2>🌊 自由市场</h2><div class='card'><p class='sub' style='margin:0'>全联盟到期球员都在这儿。规则：自由签约<b>不能超工资帽</b>（年薪 1.2M 内底薪例外）；谈判同样只有一轮：每人每个休赛期只能谈一次，提交后当场接受或拒绝，谈过的（无论成败）本休赛期锁定。<b>自由市场期间名单冻结</b>：没有球队会抢在你前面签人，没谈过的人随时都能谈，慢慢挑。等你结束休赛期，AI 球队才会从剩下的人里补齐各自阵容。你队总薪资 "+fmt(payroll(U),1)+"M / 帽 "+fmt(SALARY_CAP,2)+"M。</p></div>";
         if(!S.faPool.length){
           html += "<div class='card' style='margin-top:12px'><p class='sub' style='margin:0'>池里没人了。</p></div>";
         } else {
           var poolSorted = S.faPool.slice().sort(function(a,b){ return ovrOf(b)-ovrOf(a); });
           html += "<div class='card' style='margin-top:12px'>" + poolSorted.map(function(p){
               var lo = Math.round(demandOf(p)*0.88*10)/10, hi = Math.round(demandOf(p)*1.12*10)/10;
-              var dis = p.negClosed==="fa";
+              var dis = negLocked(p);
               return "<div class='kv'><span><b>"+esc(p.name)+"</b> <span class='mut small'>"+p.pos+" · "+p.age+"岁 · 总评 "+ovrOf(p)+(p.prevTeam? " · 原队 "+esc(teamById(p.prevTeam)?teamById(p.prevTeam).cn:p.prevTeam):"")+(p.prevTeam===S.userId?"（你放走的）":"")+"</span></span>"
                 + "<span class='num'>要价约 "+fmt(lo,1)+"–"+fmt(hi,1)+"M · 期望 "+demandYears(p)+" 年</span>"
-                + "<button class='btn small' data-act='negfa' data-a1='"+S.faPool.indexOf(p)+"' data-a2='"+esc(p.name)+"' "+(dis?"disabled":"")+">谈签约</button></div>"; }).join("")
+                + "<button class='btn small' data-act='negfa' data-a1='"+S.faPool.indexOf(p)+"' data-a2='"+esc(p.name)+"' "+(dis?"disabled":"")+">"+(negLocked(p)?"已谈判":"谈签约")+"</button></div>"; }).join("")
             + "<p class='sub' style='margin-bottom:0'>池里共 "+poolSorted.length+" 人，全部列出（按总评从高到低），排在后面的同样可以点「谈签约」。</p>"
             + "</div>";
         }
@@ -4623,8 +4608,6 @@
       else if(act==="negresign") openNeg("resign", parseInt(a1,10), a2);
       else if(act==="negfa") openNeg("fa", parseInt(a1,10), a2);
       else if(act==="negoffer") submitNegOffer();
-      else if(act==="negaccept") acceptCounter();
-      else if(act==="negreject") rejectCounter();
       else if(act==="negclose"){ S.neg = null; render(); }
       else if(act==="negstep") negStep(parseFloat(a1));
       else if(act==="finishseason") finishSeasonQuick();
