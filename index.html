@@ -995,7 +995,7 @@
             team: rt.id, idx: idx,
             cap: sp.cap || null, av: sp.av || null, outSeason: !!sp.out,
             miss: 0, injName: null, injTotal: 0, baseMin: 0, starter: false,
-            st: { gp:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 },
+            st: { gp:0, gs:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 },
             years: 2, salary: 0, pot: 0, askNoise: rnd(0.95,1.05),
             honors: { champ:0, mvp:0, fmvp:0, asg:0, allNba:0 }, peakOvr: 0, tenure: 0,
             mood: "安心", discontent: 0, talkSeason: -1, soothed: false, promise: null,
@@ -1166,7 +1166,7 @@
           if(p.justDrafted){ p.justDrafted = false; } else developPlayer(p);
           p.peakOvr = Math.max(p.peakOvr||0, ovrOf(p)); p.tenure = (p.tenure||0)+1;
           p.discontent = 0; p.mood = "安心"; p.soothed = false; p.promise = null; p.talkSeason = -1;
-          p.st = { gp:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 };
+          p.st = { gp:0, gs:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 };
           p.miss = 0; p.injName = null; p.injTotal = 0;
           p.outSeason = false; /* 赛季报销只算一个赛季:新赛季复出(奥登第二年能打);av 出勤率 / cap 限时分钟是球员体质设定,保留不清 */
         });
@@ -1408,11 +1408,15 @@
       });
       return lines;
     }
-    function commitLines(team, lines){
+    function commitLines(team, lines, starterSet){
       team.players.forEach(function(p){
         var L = lines[p.idx]; if(!L) return;
         if(L.min>0){
-          p.st.gp++; p.st.min+=L.min; p.st.pts+=L.pts; p.st.reb+=L.reb;
+          p.st.gp++;
+          /* 实际首发场次:按本场 computeLineup 派生的首发身份记账(含伤病顶替),
+             供最佳第六人按「真实首发身份」判定;季后赛走 noCommit 不记账,与 st 其余字段同口径 */
+          if(starterSet && starterSet[p.idx]) p.st.gs = (p.st.gs||0) + 1;
+          p.st.min+=L.min; p.st.pts+=L.pts; p.st.reb+=L.reb;
           p.st.ast+=L.ast; p.st.stl+=L.stl; p.st.blk+=L.blk;
         }
       });
@@ -1486,7 +1490,7 @@
       var hLines=allocStats(H,hAct,hPts,aR.reb,hR.reb);
       var aLines=allocStats(A,aAct,aPts,hR.reb,aR.reb);
       if(!opts.noCommit){
-        commitLines(H,hLines); commitLines(A,aLines);
+        commitLines(H,hLines, computeLineup(H).starterSet); commitLines(A,aLines, computeLineup(A).starterSet);
         H.pf+=hPts; H.pa+=aPts; A.pf+=aPts; A.pa+=hPts;
         if(hPts>aPts){ H.w++; A.l++; H.streak=H.streak>0?H.streak+1:1; A.streak=A.streak<0?A.streak-1:-1; }
         else { A.w++; H.l++; A.streak=A.streak>0?A.streak+1:1; H.streak=H.streak<0?H.streak-1:-1; }
@@ -3054,7 +3058,7 @@
       var np = { name: pr.name, pos: pr.pos, age: pr.age, d: pr.d.slice(), traits: pr.traits.slice(),
         prev: null, team: teamId, idx: 1000 + S.seasonIdx*100 + pickNo,
         cap: null, av: null, outSeason: false, miss: 0, injName: null, injTotal: 0, baseMin: 8, starter: false, justDrafted: true,
-        st: { gp:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 },
+        st: { gp:0, gs:0, min:0, pts:0, reb:0, ast:0, stl:0, blk:0 },
         years: 4, salary: Math.max(0.5, Math.round((5.2 - pickNo*0.14)*10)/10), pot: 0, askNoise: rnd(0.95,1.05),
         honors: { champ:0, mvp:0, fmvp:0, asg:0, allNba:0 }, peakOvr: 0, tenure: 0,
         mood: "安心", discontent: 0, talkSeason: -1, soothed: false, promise: null,
@@ -3354,9 +3358,13 @@
       awards.mip = topBy(function(p){ return p.prev==null? -99 : (ppg(p)-p.prev)*2 + (p.age<=26?1.5:0); }, 1,
         function(p){ return p.prev!=null && p.age<=28; });
       /* 最佳第六人按「当前」角色现算:以赛季场均分钟在本队排序,前五名之外才算替补。
-         不用赛季初定格的 starter 标记——轮换调整后标记会过期:场均 35 分钟的伪替补不能拿奖,被按到板凳的原首发要有资格 */
+         不用赛季初定格的 starter 标记——轮换调整后标记会过期:场均 35 分钟的伪替补不能拿奖,被按到板凳的原首发要有资格。
+         再加一道实际首发身份闸:首发场次(gs,按每场派生首发逐场记账)达到出场场次一半者不算替补——
+         伤病顶替者长期顶进首发打首发分钟,不能一边占首发身份一边领第六人(场均分钟闸挡不住他:
+         他的场均被替补时段摊低,队内排名仍在五名开外)。老存档没有 gs 字段时按 0 计,仅以分钟闸判定,不误伤。 */
       awards.sixth = topBy(function(p){ return ppg(p); }, 1, function(p){
         var t = teamById(p.team); if(!t || !p.st.gp) return false;
+        if((p.st.gs||0) * 2 >= p.st.gp) return false;
         var rank = t.players.slice().sort(function(a,b){ return (b.st.min/Math.max(1,b.st.gp)) - (a.st.min/Math.max(1,a.st.gp)); }).indexOf(p);
         return rank >= 5;
       });
