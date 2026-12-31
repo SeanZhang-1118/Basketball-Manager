@@ -508,10 +508,22 @@
         .award-team-h{ padding:8px 10px; }
         .banner::after{ font-size:64px; right:2px; }
       }
+      /* --- 首屏加载占位:静态 HTML 内置于 #app,纯 CSS 无外部资源;业务首帧 render() 写入 #app 时被整体替换 --- */
+      .boot{ min-height:100vh; min-height:100dvh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; padding:24px; box-sizing:border-box; }
+      .boot-ball{ width:64px; height:64px; border-radius:50%; background:var(--acc); position:relative; overflow:hidden; flex:none; box-shadow:inset 0 0 0 3px rgba(0,0,0,.16), var(--shadow-sm); animation:bootBounce .9s ease-in-out infinite alternate; }
+      .boot-ball::before, .boot-ball::after{ content:""; position:absolute; border:2px solid rgba(0,0,0,.32); border-radius:50%; }
+      .boot-ball::before{ inset:-16px 19px; }
+      .boot-ball::after{ inset:19px -16px; }
+      .boot-txt{ color:var(--mut); font-size:15px; letter-spacing:.25em; text-indent:.25em; }
+      .boot-bar{ width:150px; height:6px; border-radius:99px; background:var(--line2); overflow:hidden; }
+      .boot-bar i{ display:block; height:100%; width:40%; border-radius:99px; background:var(--acc); animation:bootSlide 1.2s ease-in-out infinite; }
+      @keyframes bootBounce{ from{ transform:translateY(-9px); } to{ transform:translateY(9px); } }
+      @keyframes bootSlide{ 0%{ transform:translateX(-110%); } 100%{ transform:translateX(390%); } }
+      @media (prefers-reduced-motion: reduce){ .boot-ball, .boot-bar i{ animation:none; } }
     </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app"><div class="boot" role="status" aria-label="加载中"><div class="boot-ball"></div><div class="boot-txt">加载中...</div><div class="boot-bar"><i></i></div></div></div>
     <div id="modal"></div>
     <script>
     "use strict";
