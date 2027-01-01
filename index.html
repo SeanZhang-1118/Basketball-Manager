@@ -8,7 +8,7 @@
     <title>篮球经理</title>
     <style>
       button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
-      body { padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)); }
+      body { padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)); }
     </style>
     <style>
       :root{
@@ -64,7 +64,8 @@
       .mono.sm{ width:30px; height:30px; font-size:12.5px; border-radius:7px; }
       /* ---------- nav ---------- */
       .tabbar{ position:fixed; left:0; right:0; bottom:0; z-index:40; background:var(--panel); border-top:1px solid var(--line);
-        padding-bottom:max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)); }
+        padding-bottom:max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+        padding-left:env(safe-area-inset-left, 0px); padding-right:env(safe-area-inset-right, 0px); }
       .tabbar-in{ max-width:1180px; margin:0 auto; display:flex; }
       .tabbar button{ flex:1; background:none; border:0; color:var(--mut); font:inherit; font-size:13px; padding:9px 2px 8px;
         cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:1px; min-height:52px; }
@@ -217,7 +218,7 @@
       /* ---------- modal ---------- */
       .mback{ position:fixed; inset:0; background:rgba(5,10,16,.62); z-index:60; display:flex; align-items:flex-end; justify-content:center; }
       @media (min-width:700px){ .mback{ align-items:center; } }
-      .mbox{ background:var(--panel); width:100%; max-width:560px; max-height:88vh; overflow-y:auto; border-radius:18px 18px 0 0; padding:18px; }
+      .mbox{ background:var(--panel); width:100%; max-width:560px; max-height:88vh; overflow-y:auto; border-radius:18px 18px 0 0; padding:18px; padding-bottom:calc(18px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px))); }
       @media (min-width:700px){ .mbox{ border-radius:18px; } }
       .mbox h2{ margin-top:0; }
       .choice{ display:block; width:100%; text-align:left; margin:8px 0; padding:12px 14px; }
@@ -264,10 +265,10 @@
       @media (prefers-color-scheme: dark){ .banner{ background:linear-gradient(120deg,#4a1c05,#b34a12 55%,#6b4a0d); } }
       .banner .t{ font-family:"Arial Narrow","Helvetica Neue",Arial,sans-serif; font-size:15px; letter-spacing:.14em; opacity:.85; }
       .banner .champ{ font-size:30px; font-weight:800; margin:2px 0; }
-      .toast{ position:fixed; left:50%; transform:translateX(-50%); bottom:86px; z-index:70; background:var(--ink); color:var(--bg);
+      .toast{ position:fixed; left:50%; transform:translateX(-50%); bottom:calc(86px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px))); z-index:70; background:var(--ink); color:var(--bg);
         padding:10px 18px; border-radius:99px; font-size:14px; box-shadow:var(--shadow); max-width:92vw; text-align:center; }
       /* ---------- 广告遮罩(模拟):层级最高,盖过谈判半屏弹窗(58/59)、关键球弹窗(60)、吸底条(40/44)与 toast(70) ---------- */
-      #adoverlay .adback{ position:fixed; inset:0; background:rgba(5,10,16,.8); z-index:90; display:flex; align-items:center; justify-content:center; padding:16px; }
+      #adoverlay .adback{ position:fixed; inset:0; background:rgba(5,10,16,.8); z-index:90; display:flex; align-items:center; justify-content:center; padding:16px; padding-top:max(16px, env(safe-area-inset-top, 0px)); padding-bottom:max(16px, env(safe-area-inset-bottom, 0px)); padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); }
       .adbox{ background:var(--panel); color:var(--ink); width:100%; max-width:440px; border-radius:18px; padding:20px 18px;
         padding-bottom:calc(20px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px))); text-align:center; box-shadow:var(--shadow); }
       .adprog{ height:8px; border-radius:99px; background:var(--line); overflow:hidden; margin-top:14px; }
