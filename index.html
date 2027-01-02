@@ -3464,11 +3464,111 @@
     }
     /* ================= 持久化:当前局存档 + 跨局历史档案 =================
        SAVE_KEY 存当前进行中的一局完整状态;ARCH_KEY 单独存每一局的历史战绩,
-       开始新游戏只覆盖 SAVE_KEY,不会动 ARCH_KEY。 */
-    var SAVE_KEY = "bkmgr_save_v1", ARCH_KEY = "bkmgr_archive_v1";
+       开始新游戏只覆盖 SAVE_KEY,不会动 ARCH_KEY。
+       【存储适配层】业务代码只读写内存缓存 storeCache,落盘统一走 storeSet/storeDel:
+       - 虎扑 Shaper 环境(window.ShaperAI.cloudSave 由平台容器注入时):走平台云存档——
+         slot 1 = 主存档(载荷格式与 SAVE_KEY 时代完全一致)、slot 2 = 历史战绩、slot 3 = UI 偏好;
+         平台没有删除接口,清空 = save 空字符串;读到 ""/null 都按无存档处理。
+       - 其它环境(GitHub/Space/普通浏览器):走 LS_STORE 本地后备,行为与旧版一致。
+       全部本地存储访问只收拢在 LS_STORE 一处,业务代码不得直用。 */
+    var SAVE_KEY = "bkmgr_save_v1", ARCH_KEY = "bkmgr_archive_v1", UI_KEY = "bkmgr_ui_v1";
+    var SLOT_OF = {}; SLOT_OF[SAVE_KEY] = 1; SLOT_OF[ARCH_KEY] = 2; SLOT_OF[UI_KEY] = 3;
+    var LS_STORE = {
+      get: function(k){ return localStorage.getItem(k); },
+      set: function(k, v){ localStorage.setItem(k, v); },
+      del: function(k){ localStorage.removeItem(k); }
+    };
+    var storeCache = {}; storeCache[SAVE_KEY] = null; storeCache[ARCH_KEY] = null; storeCache[UI_KEY] = null;
+    var storeReady = false;      /* 初始化读取完成前为 false:此间不向后端写,防默认空态覆盖云端存档 */
+    var initFinished = false, initTimer = null; /* 初始化只收尾一次;云端读取设看门狗超时,迟到结果一律忽略 */
+    var storeDirty = {};         /* 初始化完成前被改过的键,ready 后补写一次 */
+    var cloudMode = false;       /* true = 当前走 ShaperAI 云存档 */
+    var cloudLoadFailed = false; /* 云端读取非 200:不把失败当空档;后续检查点保存照常写入,不永久停写 */
+    var bootDone = false;        /* 首帧渲染完成前,云端提示先挂起,渲染后统一弹出 */
+    var cloudAuthNoted = false, cloudFailNoted = false, cloudPendAuth = false, cloudPendFail = false;
+    function noteCloudAuth(){
+      if(cloudAuthNoted) return; cloudAuthNoted = true;
+      if(bootDone) toast("请先登录后使用云存档"); else cloudPendAuth = true;
+    }
+    function noteCloudFail(){
+      if(cloudFailNoted) return;
+      if(bootDone){ cloudFailNoted = true; toast("⚠️ 云存档同步失败，当前进度已保留在本页，稍后保存时会自动重试。"); }
+      else cloudPendFail = true;
+    }
+    function flushCloudNotes(){
+      if(cloudPendAuth){ cloudPendAuth = false; toast("请先登录后使用云存档"); }
+      else if(cloudPendFail){ cloudPendFail = false; cloudFailNoted = true; toast("⚠️ 云存档同步失败，当前进度已保留在本页，稍后保存时会自动重试。"); }
+    }
+    function cloudSaveDone(res){
+      if(res && res.code === 200){ cloudFailNoted = false; return; }
+      if(res && res.code === 401) noteCloudAuth(); else noteCloudFail();
+    }
+    /* 写:先更新缓存,再提交后端。云端异步提交不阻塞游戏流程;
+       本地后备同步落盘,异常向上抛,沿用各调用点原有的失败处理。 */
+    function storeCommit(key){
+      if(!storeReady){ storeDirty[key] = true; return; }
+      if(cloudMode){
+        var v = storeCache[key];
+        try{
+          var p = window.ShaperAI.cloudSave.save({ slot: SLOT_OF[key], value: v == null ? "" : v });
+          if(p && typeof p.then === "function") p.then(cloudSaveDone, function(){ cloudSaveDone(null); });
+          else cloudSaveDone(p);
+        }catch(e){ cloudSaveDone(null); }
+      } else {
+        if(storeCache[key] == null) LS_STORE.del(key); else LS_STORE.set(key, storeCache[key]);
+      }
+    }
+    function storeSet(key, value){ storeCache[key] = value; storeCommit(key); }
+    function storeDel(key){ storeCache[key] = null; storeCommit(key); }
+    function storeGet(key){ return storeCache[key]; }
+    /* 启动初始化:渲染主菜单前先把三份数据读进缓存,保证「继续游戏」入口与上次存档时间准确。
+       云端读取慢/失败不锁死游戏、不弹全屏蒙层;失败只记 cloudLoadFailed,菜单照常打开。 */
+    function initStorage(done){
+      var cs = null;
+      try{ cs = window.ShaperAI && window.ShaperAI.cloudSave; }catch(e){}
+      var keys = [SAVE_KEY, ARCH_KEY, UI_KEY];
+      if(cs && typeof cs.load === "function" && typeof cs.save === "function"){
+        cloudMode = true;
+        var left = keys.length;
+        keys.forEach(function(k){
+          var settled = false;
+          function fin(res){
+            if(settled || initFinished) return; settled = true;
+            if(res && res.code === 200){
+              if(!storeDirty[k]) storeCache[k] = (res.data == null || res.data === "") ? null : res.data;
+            } else {
+              cloudLoadFailed = true;
+              if(res && res.code === 401) noteCloudAuth();
+            }
+            if(--left === 0) finishInit(done);
+          }
+          try{
+            var p = cs.load({ slot: SLOT_OF[k] });
+            if(p && typeof p.then === "function") p.then(fin, function(){ fin(null); });
+            else fin(p);
+          }catch(e){ fin(null); }
+        });
+        /* 看门狗:云端读取迟迟不返回(既不成功也不失败)时不等死——按读取失败收尾,
+           以当前缓存(空档)渲染菜单,后续检查点保存照常写入,不锁死游戏。 */
+        initTimer = setTimeout(function(){
+          initTimer = null;
+          if(!initFinished){ cloudLoadFailed = true; finishInit(done); }
+        }, 4000);
+      } else {
+        keys.forEach(function(k){ try{ storeCache[k] = LS_STORE.get(k); }catch(e){ storeCache[k] = null; } });
+        finishInit(done);
+      }
+    }
+    function finishInit(done){
+      if(initFinished) return; initFinished = true;
+      if(initTimer){ clearTimeout(initTimer); initTimer = null; }
+      storeReady = true;
+      for(var k in storeDirty){ if(storeDirty[k]){ storeDirty[k] = false; storeCommit(k); } }
+      done();
+    }
     var saveFailNoted = false; /* 存档失败只提示一次,避免每次渲染刷屏 */
     /* 存档瘦身:动态只留最新 40 条(slice(-40),留尾部);季后赛逐场球员数据只保留每个系列赛的最后一场(上一场数据卡要用),
-       更早场次只留比分;常规赛逐场数据只保留最近 3 场的球员明细。十年长局不再把 localStorage 撑爆。 */
+       更早场次只留比分;常规赛逐场数据只保留最近 3 场的球员明细。十年长局不再把存档撑爆。 */
     function slimStateForSave(st){
       if(!st) return;
       if(st.news && st.news.length>40) st.news = st.news.slice(-40); /* 保留最新 40 条:news 按时间 push、展示取末尾,截断必须留尾部 */
@@ -3489,15 +3589,14 @@
     var appScreen = "menu"; /* menu | pick | game | archive */
     var rosterTab = "roster"; /* 球队页 Tab:roster 阵容 | tactic 战术 | assets 资产 */
     var settleTab = "awards"; /* 结算页 Tab:awards 赛季奖项 | teams 最佳阵容 | asg 全明星 */
-    /* Tab 落点持久化:单独存 localStorage(UI 偏好键,不进对局存档、不影响老存档兼容),
-       关页面重开后恢复上次停留的 Tab,不再回默认 */
-    var UI_KEY = "bkmgr_ui_v1";
-    function saveUiPrefs(){ try{ localStorage.setItem(UI_KEY, JSON.stringify({ settleTab: settleTab, rosterTab: rosterTab })); }catch(e){} }
-    function loadUiPrefs(){ try{ var u = JSON.parse(localStorage.getItem(UI_KEY) || "null"); if(!u) return;
+    /* Tab 落点持久化:单独一份 UI 偏好(不进对局存档、不影响老存档兼容),
+       关页面重开后恢复上次停留的 Tab,不再回默认。走适配层(云端 slot 3 / 本地后备);
+       loadUiPrefs 改由启动初始化完成后调用,缓存就绪后才读得到。 */
+    function saveUiPrefs(){ try{ storeSet(UI_KEY, JSON.stringify({ settleTab: settleTab, rosterTab: rosterTab })); }catch(e){} }
+    function loadUiPrefs(){ try{ var u = JSON.parse(storeGet(UI_KEY) || "null"); if(!u) return;
       if(u.settleTab==="teams"||u.settleTab==="asg"||u.settleTab==="awards") settleTab = u.settleTab;
       if(u.rosterTab==="tactic"||u.rosterTab==="assets"||u.rosterTab==="roster") rosterTab = u.rosterTab;
     }catch(e){} }
-    loadUiPrefs();
     var confirmNew = false, menuErr = "";
     function persistSave(){
       if(!S) return;
@@ -3511,7 +3610,7 @@
         var ut = null; try{ ut = userTeam(); }catch(e){}
         var meta = ut ? { teamId: ut.id, teamCn: ut.cn, col: ut.col, conf: ut.conf, w: ut.w, l: ut.l,
           seasonLabel: seasonLabel(), phase: phaseLabel(), view: S.view } : {};
-        localStorage.setItem(SAVE_KEY, JSON.stringify({ v: 1, savedAt: Date.now(), meta: meta, state: state }));
+        storeSet(SAVE_KEY, JSON.stringify({ v: 1, savedAt: Date.now(), meta: meta, state: state }));
         saveFailNoted = false;
         syncArchive();
       }catch(e){
@@ -3524,15 +3623,15 @@
     }
     function peekSave(){
       try{
-        var raw = localStorage.getItem(SAVE_KEY); if(!raw) return null;
+        var raw = storeGet(SAVE_KEY); if(!raw) return null;
         var d = JSON.parse(raw); if(!d || !d.state || !d.meta) return null;
         return d;
       }catch(e){ return null; }
     }
-    function clearSave(){ try{ localStorage.removeItem(SAVE_KEY); }catch(e){} }
+    function clearSave(){ try{ storeDel(SAVE_KEY); }catch(e){} }
     function loadSave(){
       try{
-        var raw = localStorage.getItem(SAVE_KEY); if(!raw) return false;
+        var raw = storeGet(SAVE_KEY); if(!raw) return false;
         var d = JSON.parse(raw); if(!d || !d.state) return false;
         S = d.state;
         if(!S.runId) S.runId = "r" + Date.now().toString(36);
@@ -3572,10 +3671,10 @@
       }catch(e){ return false; }
     }
     function loadArchive(){
-      try{ var a = JSON.parse(localStorage.getItem(ARCH_KEY) || "[]"); return Array.isArray(a) ? a : []; }
+      try{ var a = JSON.parse(storeGet(ARCH_KEY) || "[]"); return Array.isArray(a) ? a : []; }
       catch(e){ return []; }
     }
-    function saveArchive(a){ try{ localStorage.setItem(ARCH_KEY, JSON.stringify(a)); }catch(e){} }
+    function saveArchive(a){ try{ storeSet(ARCH_KEY, JSON.stringify(a)); }catch(e){} }
     function syncArchive(){
       if(!S || !S.runId) return;
       var ut = null; try{ ut = userTeam(); }catch(e){}
@@ -3622,7 +3721,9 @@
         + "</span></span></button>"
         + "</div>"
         + (menuErr ? "<p class='bad' style='margin-top:14px'>" + esc(menuErr) + "</p>" : "")
-        + "<p class='sub' style='margin-top:22px;text-align:center'>进行中的一局会自动存档到这台设备的浏览器里，关掉页面再回来也能接着打；历史战绩单独保存，开新局不会清掉。</p>"
+        + "<p class='sub' style='margin-top:22px;text-align:center'>" + (cloudMode
+          ? "进行中的一局会自动保存到你的虎扑云存档，关掉页面再回来也能接着打；换台设备登录同一账号，进度也还在。历史战绩单独保存，开新局不会清掉。"
+          : "进行中的一局会自动存档到这台设备的浏览器里，关掉页面再回来也能接着打；历史战绩单独保存，开新局不会清掉。") + "</p>"
         + "</div>";
       return html;
     }
@@ -3666,8 +3767,8 @@
     function render(){
       if(S) syncCap(); /* 每次渲染前按当前赛季对齐工资帽,保证全站同一年只有一个帽值 */
       var app = document.getElementById("app");
-      if(appScreen === "menu"){ app.innerHTML = menuHtml(); document.getElementById("modal").innerHTML = confirmNew ? newGameConfirmHtml() : ""; return; }
-      if(appScreen === "archive"){ app.innerHTML = archiveHtml(); document.getElementById("modal").innerHTML = ""; return; }
+      if(appScreen === "menu"){ app.innerHTML = menuHtml() + (toastMsg ? "<div class='toast'>"+esc(toastMsg)+"</div>" : ""); document.getElementById("modal").innerHTML = confirmNew ? newGameConfirmHtml() : ""; return; }
+      if(appScreen === "archive"){ app.innerHTML = archiveHtml() + (toastMsg ? "<div class='toast'>"+esc(toastMsg)+"</div>" : ""); document.getElementById("modal").innerHTML = ""; return; }
       if(!S){ appScreen = "pick"; }
       if(appScreen === "pick"){ app.innerHTML = pickHtml(); document.getElementById("modal").innerHTML = ""; return; }
       var body = "";
@@ -5098,7 +5199,14 @@
     window.adTradeForce = adTradeForce; window.adWinGame = adWinGame; window.adNegForce = adNegForce;
     window.forceWinSeriesGame = forceWinSeriesGame;
 
-    render();
+    /* 启动:先完成存档初始化(三份数据读入缓存)再渲染主菜单,首屏静态占位承接等待;
+       初始化完成前不渲染、不触发任何保存,不会用默认空态覆盖云端存档。 */
+    initStorage(function(){
+      loadUiPrefs();
+      render();
+      bootDone = true;
+      flushCloudNotes();
+    });
     </script>
   </body>
 </html>
